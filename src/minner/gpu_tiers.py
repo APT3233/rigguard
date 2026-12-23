@@ -118,14 +118,48 @@ def get_tiers_for_gpu(hw: GpuHardwareInfo | None = None) -> tuple[GpuPowerTier, 
     return tuple(tiers)
 
 
-def resolve_tier_for_clock(clock_mhz: int, hw: GpuHardwareInfo | None = None) -> GpuPowerTier:
-    """Select the closest matching GpuPowerTier for a given target core clock."""
+def resolve_tier_index(clock_mhz: int, hw: GpuHardwareInfo | None = None) -> int:
+    """Return index (0..len-1) of the closest matching GpuPowerTier for a target core clock."""
     tiers = get_tiers_for_gpu(hw)
     for idx in range(len(tiers) - 1):
         midpoint = (tiers[idx].clock_mhz + tiers[idx + 1].clock_mhz) / 2.0
         if clock_mhz <= midpoint:
-            return tiers[idx]
-    return tiers[-1]
+            return idx
+    return len(tiers) - 1
+
+
+def resolve_tier_for_clock(clock_mhz: int, hw: GpuHardwareInfo | None = None) -> GpuPowerTier:
+    """Select the closest matching GpuPowerTier for a given target core clock."""
+    tiers = get_tiers_for_gpu(hw)
+    return tiers[resolve_tier_index(clock_mhz, hw)]
+
+
+def can_step_down(
+    base_clock_mhz: int,
+    step_offset: int,
+    hw: GpuHardwareInfo | None = None,
+) -> bool:
+    """Return True if at least one cooler tier exists below the current effective tier."""
+    base_idx = resolve_tier_index(base_clock_mhz, hw)
+    effective_idx = max(0, min(base_idx, base_idx + min(0, step_offset)))
+    return effective_idx > 0
+
+
+def resolve_effective_tuning(
+    cfg: AppConfig,
+    step_offset: int,
+    hw: GpuHardwareInfo | None = None,
+) -> tuple[int, int, GpuPowerTier]:
+    """Resolve effective (clock_mhz, power_limit_w, tier) after applying thermal step_offset <= 0."""
+    tiers = get_tiers_for_gpu(hw)
+    base_idx = resolve_tier_index(cfg.gpu.lock_core_clock_mhz, hw)
+    clamped_offset = min(0, step_offset)
+    eff_idx = max(0, base_idx + clamped_offset)
+    tier = tiers[eff_idx]
+    if clamped_offset == 0:
+        return cfg.gpu.lock_core_clock_mhz, cfg.gpu.power_limit_w, tier
+    eff_pl = _clamp(tier.power_limit_w, cfg.gpu.min_power_limit_w, cfg.gpu.max_power_limit_w)
+    return tier.clock_mhz, eff_pl, tier
 
 
 def resolve_target_mem_clock_mhz(

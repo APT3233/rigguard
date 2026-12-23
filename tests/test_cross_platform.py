@@ -375,6 +375,55 @@ class TestCrossPlatform(unittest.TestCase):
                 self.assertEqual(saved.mode, MinerMode.STOPPED)
                 self.assertEqual(saved.boot_delay_bypassed_at, 10155.0)
 
+    def test_resolve_effective_tuning_steps_down_and_clamps_to_quiet_tier(self) -> None:
+        from minner.gpu_tiers import can_step_down, resolve_effective_tuning, resolve_tier_index
+
+        hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+        self.assertEqual(resolve_tier_index(2000, hw_5060), 0)
+        self.assertEqual(resolve_tier_index(2700, hw_5060), 4)
+        self.assertFalse(can_step_down(2000, 0, hw_5060))
+        self.assertTrue(can_step_down(2700, 0, hw_5060))
+        self.assertFalse(can_step_down(2700, -4, hw_5060))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160"),
+                encoding="utf-8",
+            )
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            cfg = load_config(cfg_path, secrets)
+
+            clk0, pl0, t0 = resolve_effective_tuning(cfg, 0, hw_5060)
+            self.assertEqual((clk0, pl0, t0.key), (2700, 160, "high"))
+
+            clk1, pl1, t1 = resolve_effective_tuning(cfg, -1, hw_5060)
+            self.assertEqual((clk1, pl1, t1.key), (2550, 150, "strong"))
+
+            clk2, pl2, t2 = resolve_effective_tuning(cfg, -2, hw_5060)
+            self.assertEqual((clk2, pl2, t2.key), (2400, 150, "balanced"))
+
+            clk_min, pl_min, t_min = resolve_effective_tuning(cfg, -10, hw_5060)
+            self.assertEqual((clk_min, pl_min, t_min.key), (2000, 150, "quiet"))
+
+            # Custom non-tier clock preserves exact config at offset 0 and steps down cleanly at -1
+            cfg_custom_path = Path(tmp) / "custom.toml"
+            cfg_custom_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2450"),
+                encoding="utf-8",
+            )
+            cfg_custom = load_config(cfg_custom_path, secrets)
+            c0, p0, _ = resolve_effective_tuning(cfg_custom, 0, hw_5060)
+            self.assertEqual((c0, p0), (2450, 150))
+            c1, p1, t_down = resolve_effective_tuning(cfg_custom, -1, hw_5060)
+            self.assertEqual((c1, p1, t_down.key), (2200, 150, "mild"))
+
 
 if __name__ == "__main__":
     unittest.main()
