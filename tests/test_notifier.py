@@ -793,6 +793,65 @@ class TestNotifierAndController(unittest.TestCase):
             self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
             self.assertEqual(oc_calls[-1], (0, 0))
 
+    def test_consecutive_thermal_step_downs_each_deliver_telegram_alert_within_cooldown(self) -> None:
+        import json
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text(
+                "MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n"
+                "TELEGRAM_BOT_TOKEN=123:TEST\nTELEGRAM_CHAT_ID=777888\n",
+                encoding="utf-8",
+            )
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+
+            sent_texts: list[str] = []
+
+            def fake_transport(_url: str, payload: bytes) -> None:
+                sent_texts.append(json.loads(payload.decode("utf-8"))["text"])
+
+            notifier = TelegramNotifier("123:TEST", "777888", cooldown_seconds=300, transport=fake_transport)
+            runner = WatchdogRunner(
+                cfg=load_config(cfg_path, secrets_path),
+                controller=ctrl,
+                notifier=notifier,
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=Path(tmp) / "miner.env",
+            )
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            warm_gpu = GpuMetrics(76.5, 130.0, 2700, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.watchdog.read_gpu_metrics", return_value=warm_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="94.0 TH/s"),
+            ):
+                # Step-down #1: 2700 -> 2550 MHz at t=1025
+                runner.step(now_ts=1000.0)
+                runner.step(now_ts=1025.0)
+                # Step-down #2: 2550 -> 2400 MHz at t=1060 (only 35s later, well inside 300s cooldown!)
+                runner.step(now_ts=1035.0)
+                runner.step(now_ts=1060.0)
+
+            self.assertEqual(len(sent_texts), 2)
+            self.assertIn("2550 MHz", sent_texts[0])
+            self.assertIn("2400 MHz", sent_texts[1])
+
 
 if __name__ == "__main__":
     unittest.main()

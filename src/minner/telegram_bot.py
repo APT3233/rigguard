@@ -176,8 +176,18 @@ def alert_inline_markup(event_key: str) -> dict[str, Any]:
 
 
 def format_alert_html(alert: AlertEvent) -> str:
-    icon = "🚨" if alert.severity == "CRITICAL" else "⚠️"
-    title = "KHÓA MẠCH NHIỆT" if alert.event_key == "locked_thermal" else "CẢNH BÁO HỆ THỐNG"
+    if alert.event_key == "locked_thermal":
+        icon, title = "🚨", "KHÓA MẠCH NHIỆT"
+    elif alert.event_key.startswith("thermal_step_down"):
+        icon, title = "🌡️", "TỰ ĐỘNG HẠ MỨC TẢI"
+    elif alert.event_key.startswith("thermal_step_up"):
+        icon, title = "⚡", "TỰ ĐỘNG TĂNG MỨC TẢI"
+    elif alert.severity == "CRITICAL":
+        icon, title = "🚨", "CẢNH BÁO NGHIÊM TRỌNG"
+    elif alert.severity == "INFO":
+        icon, title = "ℹ️", "THÔNG BÁO HỆ THỐNG"
+    else:
+        icon, title = "⚠️", "CẢNH BÁO HỆ THỐNG"
     return (
         f"{icon} <b>minner — {title}</b>\n\n"
         f"• Mức độ: <code>{_esc(alert.severity)}</code>\n"
@@ -738,20 +748,33 @@ def _clock_menu_reply(
     toast: str = "",
 ) -> BotReply:
     snap = _read_snapshot(cfg, controller)
+    state = snap["state"]
     hw = snap["hw"]
     gpu = snap["gpu"]
     gpu_name = short_gpu_name(hw)
     tiers = get_tiers_for_gpu(hw)
     tier = resolve_tier_for_clock(cfg.gpu.lock_core_clock_mhz, hw)
+    eff_clk, eff_pl, eff_tier = resolve_effective_tuning(cfg, state.thermal_step_offset, hw)
     lines: list[str] = []
     if notice:
         lines.append(notice)
         lines.append("")
     lines.append(f"⚡ <b>CHỌN MỨC CÔNG SUẤT &amp; XUNG GPU ({_esc(gpu_name)})</b>")
-    lines.append(
-        f"• Mức hiện tại: {tier.icon} <b>{_esc(tier.label)}</b> · "
-        f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code>"
-    )
+    if state.thermal_step_offset < 0:
+        lines.append(
+            f"• Mức đang chạy (hạ nhiệt bậc {state.thermal_step_offset}): "
+            f"{eff_tier.icon} <b>{_esc(eff_tier.label)}</b> · "
+            f"<code>{eff_clk} MHz</code> / PL <code>{eff_pl}W</code>"
+        )
+        lines.append(
+            f"• Mức gốc đã chọn: {tier.icon} <b>{_esc(tier.label)}</b> · "
+            f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code>"
+        )
+    else:
+        lines.append(
+            f"• Mức hiện tại: {tier.icon} <b>{_esc(tier.label)}</b> · "
+            f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code>"
+        )
     nvme_note = (
         f" · SSD NVMe ≥ {cfg.thermal.nvme_sensor1_stop_c:.0f}°C"
         if cfg.thermal.nvme_monitoring
@@ -769,7 +792,12 @@ def _clock_menu_reply(
 
     rows: list[list[dict[str, str]]] = []
     for t in tiers:
-        mark = "✅ " if cfg.gpu.lock_core_clock_mhz == t.clock_mhz else ""
+        if state.thermal_step_offset < 0 and eff_clk == t.clock_mhz and cfg.gpu.lock_core_clock_mhz != t.clock_mhz:
+            mark = "🌡️ "
+        elif cfg.gpu.lock_core_clock_mhz == t.clock_mhz:
+            mark = "✅ "
+        else:
+            mark = ""
         ssd_part = f" · SSD {t.nvme_sensor1_stop_c:.0f}°C" if t.nvme_sensor1_stop_c > 83.0 else ""
         btn_label = f"{mark}{t.icon} {t.label} · {t.clock_mhz} MHz (GPU {t.gpu_stop_c:.0f}°C{ssd_part})"
         rows.append([{"text": btn_label, "callback_data": f"clk:{t.clock_mhz}"}])
@@ -980,16 +1008,23 @@ def _safety_menu_reply(
         lines.append(notice)
         lines.append("")
     tier = resolve_tier_for_clock(cfg.gpu.lock_core_clock_mhz, hw)
+    eff_clk, eff_pl, eff_tier = resolve_effective_tuning(cfg, state.thermal_step_offset, hw)
     lines.append("🛡️ <b>NGƯỠNG BẢO VỆ &amp; CẦU DAO NHIỆT</b>")
     lines.append(f"• Trạng thái: {badge} <b>{mode_label}</b>")
     if state.mode == MinerMode.PAUSED_BOOT_DELAY and state.last_reason:
         lines.append(
             f"• Đếm ngược: <i>{_esc(state.last_reason)} (bấm ▶️ Tiếp tục để chạy ngay)</i>"
         )
-    lines.append(
-        f"• Mức tải hiện tại: {tier.icon} <b>{_esc(tier.label)}</b> · "
-        f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code>"
-    )
+    if state.thermal_step_offset < 0:
+        lines.append(
+            f"• Mức tải hiện tại: {eff_tier.icon} <b>{_esc(eff_tier.label)}</b> "
+            f"<i>(hạ nhiệt bậc {state.thermal_step_offset}: {eff_clk} MHz / PL {eff_pl}W; gốc {cfg.gpu.lock_core_clock_mhz} MHz)</i>"
+        )
+    else:
+        lines.append(
+            f"• Mức tải hiện tại: {tier.icon} <b>{_esc(tier.label)}</b> · "
+            f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code>"
+        )
     lines.append(
         f"• Cắt nhiệt (1h): <code>{len(recent_trips)} / {cfg.thermal.breaker_max_trips}</code>"
     )

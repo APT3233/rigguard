@@ -298,7 +298,7 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(s2.last_step_change_at, 1020.0)
         self.assertIsNotNone(alert2)
         assert alert2 is not None
-        self.assertEqual(alert2.event_key, "thermal_step_down")
+        self.assertEqual(alert2.event_key, "thermal_step_down:-1")
 
         # RF3: Still 76.0C (< configured 78.0C ceiling) -> stays MINING, must NOT hard-trip PAUSED_THERMAL
         s3, a3, _ = evaluate_policy(
@@ -306,6 +306,16 @@ class TestPolicy(unittest.TestCase):
         )
         self.assertEqual(s3.mode, MinerMode.MINING)
         self.assertEqual(a3, Action.NOOP)
+
+        # Second consecutive step-down emits a distinct event_key so Telegram cooldown won't suppress it
+        s4, a4, alert4 = evaluate_policy(
+            s3, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1050.0, hw=hw_5060
+        )
+        self.assertEqual(a4, Action.RETUNE)
+        self.assertEqual(s4.thermal_step_offset, -2)
+        self.assertIsNotNone(alert4)
+        assert alert4 is not None
+        self.assertEqual(alert4.event_key, "thermal_step_down:-2")
 
     def test_hard_thermal_breach_always_preempts_soft_throttle(self) -> None:
         from minner.telemetry import GpuHardwareInfo
@@ -361,7 +371,7 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(s5.thermal_step_offset, 0)
         self.assertIsNotNone(alert5)
         assert alert5 is not None
-        self.assertEqual(alert5.event_key, "thermal_step_up")
+        self.assertEqual(alert5.event_key, "thermal_step_up:0")
 
 
 if __name__ == "__main__":

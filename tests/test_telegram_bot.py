@@ -671,6 +671,59 @@ class TestTelegramBot(unittest.TestCase):
                 self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
                 self.assertEqual(oc_calls[-1], (0, 0))
 
+    def test_clock_and_safety_menus_and_step_alerts_reflect_active_thermal_step_down(self) -> None:
+        from minner.policy import AlertEvent
+        from minner.telegram_bot import format_alert_html
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, secrets_path, miner_env_path, ctrl, _, handler = self._make_env(tmp, active=True)
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160"),
+                encoding="utf-8",
+            )
+            # Base = 2700 MHz (High), stepped down -2 -> 2400 MHz (Balanced)
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING, thermal_step_offset=-2))
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            gpu = GpuMetrics(71.0, 100.0, 2400, 15000, 16311, 13500, 1500)
+            nvme = NvmeTemps(48.0, 78.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.telegram_bot.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.telegram_bot.read_gpu_metrics", return_value=gpu),
+                patch("minner.telegram_bot.read_nvme_temps", return_value=nvme),
+                patch("minner.telegram_bot.read_recent_hashrate", return_value="85.0 TH/s"),
+            ):
+                # /clock menu must display both active stepped-down tier (2400 MHz) and base tier (2700 MHz)
+                r_clk = handler.handle_message(chat_id="777888", text="/clock", now_ts=1000.0)
+                assert r_clk is not None
+                self.assertIn("hạ nhiệt bậc -2", r_clk.text)
+                self.assertIn("2400 MHz", r_clk.text)
+                self.assertIn("2700 MHz", r_clk.text)
+                btn_by_cb = {
+                    btn["callback_data"]: btn["text"]
+                    for row in (r_clk.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertTrue(btn_by_cb["clk:2400"].startswith("🌡️ "))
+                self.assertTrue(btn_by_cb["clk:2700"].startswith("✅ "))
+
+                # Safety menu must also display active stepped-down tier (2400 MHz)
+                r_safe = handler.handle_callback(chat_id="777888", data="menu:safety", now_ts=1001.0)
+                assert r_safe is not None
+                self.assertIn("hạ nhiệt bậc -2", r_safe.text)
+                self.assertIn("2400 MHz", r_safe.text)
+
+            # Alert formatting uses dedicated non-alarming titles for step-down / step-up
+            down_html = format_alert_html(AlertEvent("thermal_step_down:-2", "INFO", "stepped down"))
+            up_html = format_alert_html(AlertEvent("thermal_step_up:0", "INFO", "stepped up"))
+            self.assertIn("🌡️", down_html)
+            self.assertIn("TỰ ĐỘNG HẠ MỨC TẢI", down_html)
+            self.assertIn("⚡", up_html)
+            self.assertIn("TỰ ĐỘNG TĂNG MỨC TẢI", up_html)
+
 
 if __name__ == "__main__":
     unittest.main()

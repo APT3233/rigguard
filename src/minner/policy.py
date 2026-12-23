@@ -522,7 +522,7 @@ def _evaluate_policy_core(
                         ),
                         Action.RETUNE,
                         AlertEvent(
-                            event_key="thermal_step_down",
+                            event_key=f"thermal_step_down:{new_offset}",
                             severity="INFO",
                             message=f"[minner] Soft-throttled live (0s downtime): {reason}",
                         ),
@@ -566,7 +566,7 @@ def _evaluate_policy_core(
                         ),
                         Action.RETUNE,
                         AlertEvent(
-                            event_key="thermal_step_up",
+                            event_key=f"thermal_step_up:{new_offset}",
                             severity="INFO",
                             message=f"[minner] Stepped clock back up live: {reason}",
                         ),
