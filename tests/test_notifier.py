@@ -432,6 +432,87 @@ class TestNotifierAndController(unittest.TestCase):
             self.assertNotIn(["systemctl", "stop", "gpu-miner.service"], commands)
             self.assertNotIn(["systemctl", "start", "gpu-miner.service"], commands)
 
+    def test_watchdog_auto_profit_switch_only_runs_while_mining_and_notifies(self) -> None:
+        from minner.earnings import CoinProfitability, TopCoinsReport
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("auto_switch_enabled = false", "auto_switch_enabled = true")
+                .replace("check_interval_seconds = 1800", "check_interval_seconds = 60"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            state_path = Path(tmp) / "state.json"
+
+            sent_keys: list[str] = []
+
+            class SpyNotifier(TelegramNotifier):
+                def send(self, event_key: str, text: str, now_ts: float | None = None, **_kw: object) -> bool:
+                    sent_keys.append(event_key)
+                    return True
+
+            ctrl = HostController("gpu-miner.service", state_path, runner=FakeRunner())
+            # 1. While PAUSED_MANUAL -> must NEVER auto-switch
+            ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_MANUAL))
+            runner = WatchdogRunner(
+                cfg=load_config(cfg_path, secrets_path),
+                controller=ctrl,
+                notifier=SpyNotifier("t", "c", 0),
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=miner_env_path,
+            )
+
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            safe_gpu = GpuMetrics(55.0, 100.0, 2000, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(46.0, 75.0, "/sys/class/hwmon/hwmon1")
+
+            fake_report = TopCoinsReport(
+                gpu_name="RTX 5060 Ti",
+                usd_to_vnd=25500.0,
+                coins=[
+                    CoinProfitability(
+                        1, "kryptex_qtc_sg", "qtc", "Quantus (QTC)", "krig", "quantus",
+                        2.0, "360 MH/s", False, 1.0, 2.0, 60.0, False,
+                        est_daily_net_usd=2.0, est_monthly_net_usd=60.0,
+                    ),
+                    CoinProfitability(
+                        2, "kryptex_prl_sg", "prl", "Pearl (PRL)", "krig", "pearl",
+                        1.0, "94 TH/s", True, 1.0, 1.0, 30.0, True,
+                        est_daily_net_usd=1.0, est_monthly_net_usd=30.0,
+                    ),
+                ],
+            )
+
+            with (
+                patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.watchdog.read_gpu_metrics", return_value=safe_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="94.0 TH/s"),
+                patch("minner.watchdog.fetch_top_profitable_coins", return_value=fake_report),
+            ):
+                runner.step(now_ts=10000.0)
+                runner.step(now_ts=10100.0)
+                self.assertEqual(load_config(cfg_path, secrets_path).active_profile, "kryptex_prl_sg")
+
+                # 2. Switch to MINING -> check #1 sets pending_hits=1; check #2 (>=60s later) executes switch!
+                ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+                runner.step(now_ts=10200.0)
+                self.assertEqual(load_config(cfg_path, secrets_path).active_profile, "kryptex_prl_sg")
+                self.assertEqual(ctrl.load_state().pending_switch_hits, 1)
+
+                runner.step(now_ts=10270.0)
+                self.assertEqual(load_config(cfg_path, secrets_path).active_profile, "kryptex_qtc_sg")
+                self.assertEqual(ctrl.load_state().last_profit_switch_at, 10270.0)
+                self.assertEqual(ctrl.load_state().pending_switch_hits, 0)
+                self.assertIn("auto_profit_switch", sent_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

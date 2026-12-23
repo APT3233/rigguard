@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from dataclasses import replace
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -12,14 +13,20 @@ import sys
 import time
 
 from minner.benchmarks import BenchmarkStore
-from minner.cli import write_miner_env
+from minner.cli import cmd_switch, write_miner_env
 from minner.config import AppConfig, build_miner_command, load_config, validate_live_config
 from minner.controller import HostController, create_controller
-from minner.earnings import parse_hashrate_to_hs, profile_to_kryptex_ticker, reference_hashrates_for_gpu
+from minner.earnings import (
+    fetch_top_profitable_coins,
+    parse_hashrate_to_hs,
+    profile_to_kryptex_ticker,
+    reference_hashrates_for_gpu,
+)
 from minner.gpu_tiers import resolve_effective_tuning, resolve_target_mem_clock_mhz
 from minner.notifier import TelegramNotifier
 from minner.platform_paths import default_paths_for_platform
 from minner.policy import Action, MinerMode, WatchdogState, evaluate_policy
+from minner.profit_switcher import evaluate_profit_switch
 from minner.telegram_bot import (
     TelegramBotHandler,
     TelegramCommandPoller,
@@ -69,6 +76,7 @@ class WatchdogRunner:
         self._mining_started_at: float | None = None
         self._mining_profile: str | None = None
         self._last_benchmark_at: float | None = None
+        self._last_profit_check_at: float | None = None
         self._benchmarks = BenchmarkStore(controller.state_file.parent / "benchmarks.json")
         self._last_summary_at: float | None = None
         self._bot_poller: TelegramCommandPoller | None = None
@@ -205,9 +213,113 @@ class WatchdogRunner:
         if new_state.mode == MinerMode.MINING:
             live_hr = self._check_zero_hashrate(now)
             self._maybe_record_benchmark(now, new_state, gpu, live_hr)
+            self._check_auto_profit_switch(now, new_state, gpu, live_hr)
 
         self._check_periodic_summary(now)
         return new_state
+
+    def _check_auto_profit_switch(
+        self,
+        now: float,
+        state: WatchdogState,
+        gpu: object,
+        live_hr: str | None,
+    ) -> None:
+        pcfg = self.cfg.profitability
+        if not pcfg.auto_switch_enabled or state.mode != MinerMode.MINING:
+            return
+        if not (self._config_path and self._secrets_path and self._miner_env_path):
+            return
+        if (
+            self._last_profit_check_at is not None
+            and (now - self._last_profit_check_at) < pcfg.check_interval_seconds
+        ):
+            return
+        self._last_profit_check_at = now
+
+        live_power_w = float(getattr(gpu, "power_w", 0.0) or 0.0) if gpu is not None else None
+        try:
+            report = fetch_top_profitable_coins(
+                cfg=self.cfg,
+                hw=self._gpu_hw,
+                live_hashrate_str=live_hr,
+                limit=max(5, len(self.cfg.profiles)),
+                benchmarks=self._benchmarks.load(),
+                live_power_w=live_power_w,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Auto-profit-switch check failed: %s", exc)
+            return
+
+        decision = evaluate_profit_switch(
+            active_profile=self.cfg.active_profile,
+            report=report,
+            cfg=self.cfg,
+            last_switch_at=state.last_profit_switch_at,
+            pending_profile=state.pending_switch_profile,
+            pending_hits=state.pending_switch_hits,
+            now_ts=now,
+        )
+
+        if decision.should_switch and decision.target_profile:
+            with self.controller.state_lock():
+                cur = self.controller.load_state()
+                if cur.mode != MinerMode.MINING:
+                    return
+            sink: list[str] = []
+            rc = cmd_switch(
+                self._config_path,
+                self._secrets_path,
+                self._miner_env_path,
+                self.controller,
+                decision.target_profile,
+                now_ts=now,
+                sink=sink,
+            )
+            if rc == 0:
+                self._reload_config_if_possible()
+                self._mining_started_at = now
+                self._mining_profile = decision.target_profile
+                self._missing_hashrate_since = now
+                with self.controller.state_lock():
+                    cur = self.controller.load_state()
+                    self.controller.save_state(
+                        replace(
+                            cur,
+                            thermal_step_offset=0,
+                            soft_hot_since=None,
+                            soft_cool_since=None,
+                            last_profit_switch_at=now,
+                            pending_switch_profile=None,
+                            pending_switch_hits=0,
+                            last_reason=f"Auto-profit-switched: {decision.reason}",
+                            updated_at=now,
+                        )
+                    )
+                self.notifier.send(
+                    "auto_profit_switch",
+                    f"🤖 <b>minner — Tự động đổi Coin lời hơn</b>\n\n"
+                    f"• Profile mới: <code>{decision.target_profile}</code>\n"
+                    f"• Lý do: {decision.reason}",
+                    now_ts=now,
+                )
+            return
+
+        if (
+            decision.pending_profile != state.pending_switch_profile
+            or decision.pending_hits != state.pending_switch_hits
+        ):
+            with self.controller.state_lock():
+                cur = self.controller.load_state()
+                if cur.mode == MinerMode.MINING:
+                    self.controller.save_state(
+                        replace(
+                            cur,
+                            pending_switch_profile=decision.pending_profile,
+                            pending_switch_hits=decision.pending_hits,
+                            updated_at=now,
+                        )
+                    )
 
     def _maybe_record_benchmark(
         self,

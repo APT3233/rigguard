@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -49,6 +49,9 @@ class WatchdogState:
     soft_hot_since: float | None = None
     soft_cool_since: float | None = None
     last_step_change_at: float | None = None
+    last_profit_switch_at: float | None = None
+    pending_switch_profile: str | None = None
+    pending_switch_hits: int = 0
     last_reason: str = "Initial safe paused state"
     updated_at: float = 0.0
 
@@ -65,6 +68,9 @@ class WatchdogState:
             "soft_hot_since": self.soft_hot_since,
             "soft_cool_since": self.soft_cool_since,
             "last_step_change_at": self.last_step_change_at,
+            "last_profit_switch_at": self.last_profit_switch_at,
+            "pending_switch_profile": self.pending_switch_profile,
+            "pending_switch_hits": self.pending_switch_hits,
             "last_reason": self.last_reason,
             "updated_at": self.updated_at,
         }
@@ -105,6 +111,17 @@ class WatchdogState:
                 if data.get("last_step_change_at") is not None
                 else None
             ),
+            last_profit_switch_at=(
+                float(data["last_profit_switch_at"])
+                if data.get("last_profit_switch_at") is not None
+                else None
+            ),
+            pending_switch_profile=(
+                str(data["pending_switch_profile"])
+                if data.get("pending_switch_profile") is not None
+                else None
+            ),
+            pending_switch_hits=max(0, int(data.get("pending_switch_hits", 0))),
             last_reason=str(data.get("last_reason", "")),
             updated_at=float(data.get("updated_at", 0.0)),
         )
@@ -169,6 +186,27 @@ def evaluate_policy(
     hw: GpuHardwareInfo | None = None,
 ) -> tuple[WatchdogState, Action, AlertEvent | None]:
     """Compute next WatchdogState, OS action, and optional alert purely from inputs."""
+    next_state, action, alert = _evaluate_policy_core(
+        state, cfg, gpu, nvme, now_ts, uptime_seconds=uptime_seconds, hw=hw
+    )
+    next_state = replace(
+        next_state,
+        last_profit_switch_at=state.last_profit_switch_at,
+        pending_switch_profile=state.pending_switch_profile,
+        pending_switch_hits=state.pending_switch_hits,
+    )
+    return next_state, action, alert
+
+
+def _evaluate_policy_core(
+    state: WatchdogState,
+    cfg: AppConfig,
+    gpu: GpuMetrics | None,
+    nvme: NvmeTemps | None,
+    now_ts: float,
+    uptime_seconds: float | None = None,
+    hw: GpuHardwareInfo | None = None,
+) -> tuple[WatchdogState, Action, AlertEvent | None]:
     bypass_ts = state.boot_delay_bypassed_at
     step_offset = min(0, state.thermal_step_offset)
     last_step_at = state.last_step_change_at
