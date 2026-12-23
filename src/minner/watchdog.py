@@ -60,6 +60,7 @@ class WatchdogRunner:
         self._custom_uptime_reader = uptime_reader
         self._running = True
         self._missing_hashrate_since: float | None = None
+        self._zero_hashrate_restart_timestamps: list[float] = []
         self._last_summary_at: float | None = None
         self._bot_poller: TelegramCommandPoller | None = None
 
@@ -208,15 +209,74 @@ class WatchdogRunner:
         if self._missing_hashrate_since is None:
             self._missing_hashrate_since = now
             return
-        if (now - self._missing_hashrate_since) >= self.cfg.alerts.zero_hashrate_alert_seconds:
+        if (now - self._missing_hashrate_since) < self.cfg.alerts.zero_hashrate_alert_seconds:
+            return
+
+        # Prune restarts older than 1 hour
+        self._zero_hashrate_restart_timestamps = [
+            ts for ts in self._zero_hashrate_restart_timestamps if (now - ts) <= 3600.0
+        ]
+        max_restarts = self.cfg.alerts.zero_hashrate_max_restarts_per_hour
+        if self.cfg.alerts.zero_hashrate_auto_restart and max_restarts > 0:
+            if len(self._zero_hashrate_restart_timestamps) < max_restarts:
+                restarted = False
+                with self.controller.state_lock():
+                    cur_state = self.controller.load_state()
+                    if cur_state.mode == MinerMode.MINING:
+                        if self._miner_env_path is not None:
+                            write_miner_env(self.cfg, self._miner_env_path)
+                        self.controller.stop_miner()
+                        self.controller.apply_mining_tuning(
+                            power_limit_w=self.cfg.gpu.power_limit_w,
+                            min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
+                            lock_clock_mhz=self.cfg.gpu.lock_core_clock_mhz,
+                            lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                        )
+                        binary_path, miner_args = build_miner_command(self.cfg)
+                        restarted = self.controller.start_miner(
+                            binary_path=binary_path,
+                            args=miner_args,
+                        )
+                        if not restarted:
+                            self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
+                self._zero_hashrate_restart_timestamps.append(now)
+                self._missing_hashrate_since = now
+                count = len(self._zero_hashrate_restart_timestamps)
+                status_line = (
+                    f"• Hành động: Đã tự động khởi động lại miner (<code>{count}/{max_restarts}</code> lần/giờ)."
+                    if restarted
+                    else f"• Hành động: Tự động khởi động lại thất bại (<code>{count}/{max_restarts}</code> lần/giờ); đã trả xung GPU mặc định."
+                )
+                self.notifier.send(
+                    "zero_hashrate",
+                    f"⚠️ <b>minner — Cảnh báo mất Hashrate</b>\n\n"
+                    f"• Không ghi nhận hashrate hợp lệ trong <code>{self.cfg.alerts.zero_hashrate_alert_seconds}s</code>\n"
+                    f"• Giá trị gần nhất: <code>{hr or 'không có'}</code>\n"
+                    f"{status_line}\n"
+                    f"• Gửi /status để kiểm tra chi tiết.",
+                    now_ts=now,
+                )
+                return
+
             self.notifier.send(
                 "zero_hashrate",
-                f"⚠️ <b>minner — Cảnh báo mất Hashrate</b>\n\n"
+                f"🚨 <b>minner — Mất Hashrate (hết hạn mức tự khởi động lại)</b>\n\n"
                 f"• Không ghi nhận hashrate hợp lệ trong <code>{self.cfg.alerts.zero_hashrate_alert_seconds}s</code>\n"
                 f"• Giá trị gần nhất: <code>{hr or 'không có'}</code>\n"
-                f"• Gửi /status để kiểm tra chi tiết.",
+                f"• Đã dùng hết <code>{len(self._zero_hashrate_restart_timestamps)}/{max_restarts}</code> lượt tự khởi động lại trong 1 giờ.\n"
+                f"• Gửi /status hoặc kiểm tra kết nối mạng/pool.",
                 now_ts=now,
             )
+            return
+
+        self.notifier.send(
+            "zero_hashrate",
+            f"⚠️ <b>minner — Cảnh báo mất Hashrate</b>\n\n"
+            f"• Không ghi nhận hashrate hợp lệ trong <code>{self.cfg.alerts.zero_hashrate_alert_seconds}s</code>\n"
+            f"• Giá trị gần nhất: <code>{hr or 'không có'}</code>\n"
+            f"• Gửi /status để kiểm tra chi tiết.",
+            now_ts=now,
+        )
 
     def shutdown(self, reason: str = "shutdown") -> None:
         LOGGER.info("Watchdog shutting down (%s): stopping miner & resetting GPU clocks", reason)
