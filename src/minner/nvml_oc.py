@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger("minner.nvml_oc")
 
+# Master feature switch: temporarily disabled; flip to True to re-enable NVML OC UI & execution
+OC_FEATURE_ENABLED = False
+
 SAFE_CORE_OFFSET_MIN_MHZ = -300
 SAFE_CORE_OFFSET_MAX_MHZ = 350
 SAFE_MEM_OFFSET_MIN_MHZ = -500
@@ -109,14 +112,19 @@ def validate_oc_offsets(core_offset_mhz: int, mem_offset_mhz: int) -> list[str]:
     return errors
 
 
+def is_oc_feature_enabled() -> bool:
+    """Return True only when the NVML OC feature switch is enabled."""
+    return bool(OC_FEATURE_ENABLED)
+
+
 def resolve_target_oc_offsets(
     cfg: AppConfig,
     *,
     thermal_step_offset: int = 0,
     lock_mem_clock_mhz: int | None = None,
 ) -> tuple[int, int]:
-    """Resolve effective (core_offset_mhz, mem_offset_mhz) honoring thermal safety and VRAM locks."""
-    if not cfg.gpu.oc_offset_enabled or thermal_step_offset < 0:
+    """Resolve effective (core_offset_mhz, mem_offset_mhz) honoring master switch, thermal safety, and VRAM locks."""
+    if not is_oc_feature_enabled() or not cfg.gpu.oc_offset_enabled or thermal_step_offset < 0:
         return (0, 0)
     core_off = cfg.gpu.core_clock_offset_mhz
     mem_off = 0 if (lock_mem_clock_mhz is not None and lock_mem_clock_mhz > 0) else cfg.gpu.mem_clock_offset_mhz

@@ -46,6 +46,7 @@ from minner.gpu_tiers import (
 )
 from minner.nvml_oc import (
     get_oc_presets_for_gpu,
+    is_oc_feature_enabled,
     read_nvml_clock_offsets,
     resolve_target_oc_offsets,
 )
@@ -289,7 +290,7 @@ def format_telegram_status_html(
             f"• Mức chạy: {tier.icon} <b>{_esc(tier.label)}</b> · "
             f"<i>khóa {cfg.gpu.lock_core_clock_mhz} MHz / PL {cfg.gpu.power_limit_w}W</i>{mem_tag}"
         )
-    if cfg.gpu.oc_offset_enabled:
+    if is_oc_feature_enabled() and cfg.gpu.oc_offset_enabled:
         oc_core, oc_mem = resolve_target_oc_offsets(
             cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
         )
@@ -404,7 +405,7 @@ def _home_menu_reply(
         f"<i>(ngắt GPU ≥ {cfg.thermal.gpu_stop_c:.0f}°C)</i>"
     )
     lines.append(f"• Coin: <b>{_esc(coin_lbl)}</b> · Hashrate: <b>{_esc(snap['hashrate'] or 'N/A')}</b>")
-    if cfg.gpu.oc_offset_enabled:
+    if is_oc_feature_enabled() and cfg.gpu.oc_offset_enabled:
         oc_core, oc_mem = resolve_target_oc_offsets(
             cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
         )
@@ -425,30 +426,50 @@ def _home_menu_reply(
             lines.append(f"• NVMe: {c_icon} <b>{nvme.composite_c:.0f}°C</b>")
     lines.append("\n<i>Chọn chức năng bên dưới (không cần gõ lệnh):</i>")
 
-    markup = {
-        "inline_keyboard": [
+    home_rows = [
+        [
+            {"text": "📊 Xem chi tiết", "callback_data": "act:status"},
+            {"text": "💰 Thu nhập & Số dư", "callback_data": "menu:earnings"},
+        ],
+        [
+            {"text": "🏆 Top 5 Coin lời nhất", "callback_data": "menu:top"},
+            {"text": "🪙 Tất cả Coin / Pool", "callback_data": "menu:coins"},
+        ],
+    ]
+    if is_oc_feature_enabled():
+        home_rows.extend(
             [
-                {"text": "📊 Xem chi tiết", "callback_data": "act:status"},
-                {"text": "💰 Thu nhập & Số dư", "callback_data": "menu:earnings"},
-            ],
+                [
+                    {"text": "⚡ Chỉnh Watt / Xung", "callback_data": "menu:clock"},
+                    {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
+                ],
+                [
+                    {"text": "⏸️ Tạm dừng / Hẹn giờ", "callback_data": "menu:pause"},
+                    {"text": "▶️ Tiếp tục đào", "callback_data": "act:resume"},
+                ],
+                [
+                    {"text": "🛡️ An toàn & Mở khóa", "callback_data": "menu:safety"},
+                    {"text": "🔄 Làm mới", "callback_data": "menu:home"},
+                ],
+            ]
+        )
+    else:
+        home_rows.extend(
             [
-                {"text": "🏆 Top 5 Coin lời nhất", "callback_data": "menu:top"},
-                {"text": "🪙 Tất cả Coin / Pool", "callback_data": "menu:coins"},
-            ],
-            [
-                {"text": "⚡ Chỉnh Watt / Xung", "callback_data": "menu:clock"},
-                {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
-            ],
-            [
-                {"text": "⏸️ Tạm dừng / Hẹn giờ", "callback_data": "menu:pause"},
-                {"text": "▶️ Tiếp tục đào", "callback_data": "act:resume"},
-            ],
-            [
-                {"text": "🛡️ An toàn & Mở khóa", "callback_data": "menu:safety"},
-                {"text": "🔄 Làm mới", "callback_data": "menu:home"},
-            ],
-        ]
-    }
+                [
+                    {"text": "⚡ Chỉnh Watt / Xung", "callback_data": "menu:clock"},
+                    {"text": "⏸️ Tạm dừng / Hẹn giờ", "callback_data": "menu:pause"},
+                ],
+                [
+                    {"text": "▶️ Tiếp tục đào", "callback_data": "act:resume"},
+                    {"text": "🛡️ An toàn & Mở khóa", "callback_data": "menu:safety"},
+                ],
+                [
+                    {"text": "🔄 Làm mới", "callback_data": "menu:home"},
+                ],
+            ]
+        )
+    markup = {"inline_keyboard": home_rows}
     return BotReply(
         text="\n".join(lines),
         reply_markup=markup,
@@ -752,13 +773,21 @@ def _clock_menu_reply(
         ssd_part = f" · SSD {t.nvme_sensor1_stop_c:.0f}°C" if t.nvme_sensor1_stop_c > 83.0 else ""
         btn_label = f"{mark}{t.icon} {t.label} · {t.clock_mhz} MHz (GPU {t.gpu_stop_c:.0f}°C{ssd_part})"
         rows.append([{"text": btn_label, "callback_data": f"clk:{t.clock_mhz}"}])
-    rows.append(
-        [
-            {"text": "🔄 Đo lại Watt thực tế", "callback_data": "menu:clock"},
-            {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
-        ]
-    )
-    rows.append([{"text": "⬅️ Menu chính", "callback_data": "menu:home"}])
+    if is_oc_feature_enabled():
+        rows.append(
+            [
+                {"text": "🔄 Đo lại Watt thực tế", "callback_data": "menu:clock"},
+                {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
+            ]
+        )
+        rows.append([{"text": "⬅️ Menu chính", "callback_data": "menu:home"}])
+    else:
+        rows.append(
+            [
+                {"text": "🔄 Đo lại Watt thực tế", "callback_data": "menu:clock"},
+                {"text": "⬅️ Menu chính", "callback_data": "menu:home"},
+            ]
+        )
     return BotReply(text="\n".join(lines), reply_markup={"inline_keyboard": rows}, toast=toast)
 
 
@@ -1131,6 +1160,11 @@ class TelegramBotHandler:
             return _home_menu_reply(cfg, self.controller)
 
         if cmd_token == "/help":
+            oc_help_line = (
+                "• /oc — Bật/tắt ép xung NVML Core/Mem (cần PIN khi bật; tắt 1 chạm)\n"
+                if is_oc_feature_enabled()
+                else ""
+            )
             return BotReply(
                 text=(
                     "🤖 <b>minner Bot — Hướng dẫn nhanh</b>\n\n"
@@ -1141,7 +1175,7 @@ class TelegramBotHandler:
                     "• /top — Xem Top 5 coin đào lời nhất &amp; bấm đổi ngay\n"
                     "• /switch — Chọn Coin / Pool đào\n"
                     "• /clock — Chọn mức Watt &amp; xung GPU\n"
-                    "• /oc — Bật/tắt ép xung NVML Core/Mem (cần PIN khi bật; tắt 1 chạm)\n"
+                    f"{oc_help_line}"
                     "• /pause — Tạm dừng / hẹn giờ dừng (VD: <code>/pause 2h</code>)\n"
                     "• /resume — Tiếp tục đào\n"
                     "• /unlock — Xem ngưỡng an toàn &amp; mở khóa nhiệt"
@@ -1271,10 +1305,7 @@ class TelegramBotHandler:
             )
 
         if cmd_token == "/oc":
-            if not args:
-                return _oc_menu_reply(cfg, self.controller, unlocked=self._is_oc_unlocked(now))
-            sub_cmd = args[0].lower()
-            if sub_cmd == "off":
+            if args and args[0].lower() == "off":
                 self._oc_pin_buffer = ""
                 rc, msg = cmd_set_oc_offset(
                     self.config_path, self.secrets_path, self.controller, enabled=False, now_ts=now
@@ -1285,9 +1316,20 @@ class TelegramBotHandler:
                     if rc == 0
                     else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
                 )
+                if not is_oc_feature_enabled():
+                    return _home_menu_reply(new_cfg, self.controller, banner=notice)
                 return _oc_menu_reply(
                     new_cfg, self.controller, unlocked=self._is_oc_unlocked(now), notice=notice
                 )
+            if not is_oc_feature_enabled():
+                return _home_menu_reply(
+                    cfg,
+                    self.controller,
+                    banner="⛔ <b>Tính năng ép xung NVML OC hiện đang tạm tắt (disabled).</b>",
+                )
+            if not args:
+                return _oc_menu_reply(cfg, self.controller, unlocked=self._is_oc_unlocked(now))
+            sub_cmd = args[0].lower()
             if sub_cmd == "on":
                 if len(args) < 2:
                     return _oc_menu_reply(
@@ -1365,6 +1407,42 @@ class TelegramBotHandler:
             self._oc_pin_buffer = ""
             return _home_menu_reply(cfg, self.controller, toast="Đã cập nhật bảng điều khiển")
 
+        if cb == "act:oc_off":
+            self._oc_pin_buffer = ""
+            rc, msg = cmd_set_oc_offset(
+                self.config_path, self.secrets_path, self.controller, enabled=False, now_ts=now
+            )
+            new_cfg = load_config(self.config_path, self.secrets_path)
+            notice = (
+                "🛑 <b>OK — Đã tắt ép xung NVML (trả 0 / 0 MHz ngay lập tức).</b>"
+                if rc == 0
+                else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+            )
+            if not is_oc_feature_enabled():
+                return _home_menu_reply(
+                    new_cfg, self.controller, banner=notice, toast="Đã tắt OC (0/0 MHz)"
+                )
+            return _oc_menu_reply(
+                new_cfg,
+                self.controller,
+                unlocked=self._is_oc_unlocked(now),
+                notice=notice,
+                toast="Đã tắt OC (0/0 MHz)" if rc == 0 else "Lỗi tắt OC",
+            )
+
+        if (
+            cb in ("menu:oc", "menu:oc_pin", "act:oc_lock")
+            or cb.startswith("ocpin:")
+            or cb.startswith("ocset:")
+        ) and not is_oc_feature_enabled():
+            self._oc_pin_buffer = ""
+            return _home_menu_reply(
+                cfg,
+                self.controller,
+                banner="⛔ <b>Tính năng ép xung NVML OC hiện đang tạm tắt (disabled).</b>",
+                toast="Tính năng OC đang tạm tắt",
+            )
+
         if cb == "menu:oc":
             self._oc_pin_buffer = ""
             return _oc_menu_reply(
@@ -1395,25 +1473,6 @@ class TelegramBotHandler:
                     toast="Đang khóa nhập PIN",
                 )
             return _oc_pin_pad_reply(0, toast="Nhập PIN mở khóa OC")
-
-        if cb == "act:oc_off":
-            self._oc_pin_buffer = ""
-            rc, msg = cmd_set_oc_offset(
-                self.config_path, self.secrets_path, self.controller, enabled=False, now_ts=now
-            )
-            new_cfg = load_config(self.config_path, self.secrets_path)
-            notice = (
-                "🛑 <b>OK — Đã tắt ép xung NVML (trả 0 / 0 MHz ngay lập tức).</b>"
-                if rc == 0
-                else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
-            )
-            return _oc_menu_reply(
-                new_cfg,
-                self.controller,
-                unlocked=self._is_oc_unlocked(now),
-                notice=notice,
-                toast="Đã tắt OC (0/0 MHz)" if rc == 0 else "Lỗi tắt OC",
-            )
 
         if cb == "act:oc_lock":
             self._oc_pin_buffer = ""
@@ -1768,10 +1827,11 @@ class TelegramCommandPoller:
         if not bot_token or bot_token == self._registered_token:
             return
         try:
-            self._call(bot_token, "setMyCommands", {"commands": BOT_COMMANDS})
+            cmds = [c for c in BOT_COMMANDS if is_oc_feature_enabled() or c["command"] != "oc"]
+            self._call(bot_token, "setMyCommands", {"commands": cmds})
             self._call(bot_token, "setChatMenuButton", {"menu_button": {"type": "commands"}})
             self._registered_token = bot_token
-            LOGGER.info("Registered %d Telegram bot menu commands & menu button", len(BOT_COMMANDS))
+            LOGGER.info("Registered %d Telegram bot menu commands & menu button", len(cmds))
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Failed to register Telegram bot commands: %s", exc)
 

@@ -766,6 +766,7 @@ class TestNotifierAndController(unittest.TestCase):
             safe_nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
 
             with (
+                patch("minner.nvml_oc.OC_FEATURE_ENABLED", True),
                 patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
                 patch("minner.watchdog.read_gpu_metrics", return_value=warm_gpu),
                 patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
@@ -781,6 +782,7 @@ class TestNotifierAndController(unittest.TestCase):
                 WatchdogState(mode=MinerMode.MINING, thermal_trip_timestamps=[1000.0, 1100.0])
             )
             with (
+                patch("minner.nvml_oc.OC_FEATURE_ENABLED", True),
                 patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
                 patch("minner.watchdog.read_gpu_metrics", return_value=hot_gpu),
                 patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),

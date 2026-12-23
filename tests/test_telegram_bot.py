@@ -565,6 +565,31 @@ class TestTelegramBot(unittest.TestCase):
                 patch("minner.telegram_bot.read_nvml_clock_offsets", return_value=live_oc),
                 patch("minner.cli.read_gpu_hardware_info", return_value=hw_5060),
             ):
+                # 0. When OC_FEATURE_ENABLED is False (default): button hidden and /oc on refused
+                r_home_off = handler.handle_message(chat_id="777888", text="/menu", now_ts=999.0)
+                assert r_home_off is not None
+                home_off_cbs = {
+                    btn["callback_data"]
+                    for row in (r_home_off.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertNotIn("menu:oc", home_off_cbs)
+                r_oc_dis = handler.handle_message(chat_id="777888", text="/oc", now_ts=999.5)
+                assert r_oc_dis is not None
+                self.assertIn("tạm tắt", r_oc_dis.text.lower())
+                r_help_off = handler.handle_message(chat_id="777888", text="/help", now_ts=999.6)
+                assert r_help_off is not None
+                self.assertNotIn("/oc", r_help_off.text)
+
+            with (
+                patch("minner.nvml_oc.OC_FEATURE_ENABLED", True),
+                patch("minner.telegram_bot.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.telegram_bot.read_gpu_metrics", return_value=gpu),
+                patch("minner.telegram_bot.read_nvme_temps", return_value=nvme),
+                patch("minner.telegram_bot.read_recent_hashrate", return_value="91.0 TH/s"),
+                patch("minner.telegram_bot.read_nvml_clock_offsets", return_value=live_oc),
+                patch("minner.cli.read_gpu_hardware_info", return_value=hw_5060),
+            ):
                 # 1. Home menu exposes OC card button
                 r_home = handler.handle_message(chat_id="777888", text="/menu", now_ts=1000.0)
                 assert r_home is not None

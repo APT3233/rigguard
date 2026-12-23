@@ -37,7 +37,7 @@ from minner.gpu_tiers import (
     short_gpu_name,
 )
 from minner.notifier import TelegramNotifier
-from minner.nvml_oc import resolve_target_oc_offsets, validate_oc_offsets
+from minner.nvml_oc import is_oc_feature_enabled, resolve_target_oc_offsets, validate_oc_offsets
 from minner.platform_paths import atomic_write_private, default_paths_for_platform, is_windows
 from minner.policy import MinerMode, WatchdogState
 from minner.telemetry import (
@@ -584,6 +584,8 @@ def cmd_set_oc_offset(
     now_ts: float | None = None,
 ) -> tuple[int, str]:
     """Enable/disable and configure NVML Core/Memory clock offsets safely, applying live if mining."""
+    if enabled and not is_oc_feature_enabled():
+        return 1, "ERROR: NVML OC feature is temporarily disabled."
     now = time.time() if now_ts is None else now_ts
     with controller.state_lock():
         cur_cfg = load_config(config_path, secrets_path)
@@ -716,7 +718,7 @@ def format_status_report(cfg: AppConfig, controller: HostController) -> str:
         )
         oc_note = (
             f" | OC {eff_core_off:+d}/{eff_mem_off:+d} MHz"
-            if cfg.gpu.oc_offset_enabled
+            if is_oc_feature_enabled() and cfg.gpu.oc_offset_enabled
             else ""
         )
         lines.append(
@@ -1045,7 +1047,11 @@ def main(argv: list[str] | None = None) -> int:
             from minner.nvml_oc import read_nvml_clock_offsets
 
             live_oc = read_nvml_clock_offsets()
-            st = "ENABLED" if cfg.gpu.oc_offset_enabled else "DISABLED"
+            st = (
+                "TEMPORARILY DISABLED"
+                if not is_oc_feature_enabled()
+                else ("ENABLED" if cfg.gpu.oc_offset_enabled else "DISABLED")
+            )
             live_str = (
                 f" | live NVML: Core {live_oc.core_offset_mhz:+d} / Mem {live_oc.mem_offset_mhz:+d} MHz"
                 if live_oc is not None
