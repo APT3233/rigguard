@@ -24,7 +24,8 @@ WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 SAFE_ARG_RE = re.compile(r"^[^\s\\'\";`$|&<>()\x00-\x1f]+$")
 SAFE_PATH_RE = re.compile(r"^[^\r\n\x00'\";`$|&<>()]+$")
 SUPPORTED_MINERS = {"rigel", "krig"}
-CORE_BOUND_ALGORITHMS = {"pearl", "quantus"}
+# Pearl allocates ~15 GB VRAM and is memory-bandwidth-bound; only pure core-bound algos default to low VRAM clock.
+CORE_BOUND_ALGORITHMS = {"quantus"}
 VALID_MEMORY_CLOCK_MODES = {"default", "low"}
 DEFAULT_LOW_MEM_CLOCK_MHZ = 810
 RIGEL_COIN_ALGOS = {

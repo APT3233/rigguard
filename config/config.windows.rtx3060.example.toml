@@ -69,7 +69,7 @@ algorithm = "pearl"
 coin = "pearl"
 url = "stratum+ssl://prl-sg.kryptex.network:8048"
 failover_urls = ["stratum+ssl://prl-eu.kryptex.network:8048", "stratum+ssl://prl-us.kryptex.network:8048"]
-memory_clock_mode = "low"
+memory_clock_mode = "default"
 password = "x"
 description = "Kryptex Pool SG - Pearl (KRig 0% fee, TLSv1.3, Auto-BTC, Top #1 RTX 3060)"
 

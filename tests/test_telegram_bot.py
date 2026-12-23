@@ -469,6 +469,7 @@ class TestTelegramBot(unittest.TestCase):
             cfg_path, secrets_path, miner_env_path, ctrl, _, handler = self._make_env(tmp, active=True)
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8")
+                .replace('active_profile = "kryptex_prl_sg"', 'active_profile = "kryptex_qtc_sg"')
                 .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
                 .replace("electricity_cost_usd_per_kwh = 0.0", "electricity_cost_usd_per_kwh = 0.12"),
                 encoding="utf-8",

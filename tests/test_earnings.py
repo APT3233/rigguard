@@ -235,8 +235,8 @@ class TestEarnings(unittest.TestCase):
                 raise RuntimeError(f"Unavailable: {url}")
 
             benchmarks = {
-                "kryptex_prl_sg@2000:low": ProfileBenchmark(
-                    "kryptex_prl_sg", 2000, "low", 100.0e12, 90.0, 10, 1000.0
+                "kryptex_prl_sg@2000:default": ProfileBenchmark(
+                    "kryptex_prl_sg", 2000, "default", 100.0e12, 90.0, 10, 1000.0
                 ),
                 "kryptex_cfx_sg@2000:default": ProfileBenchmark(
                     "kryptex_cfx_sg", 2000, "default", 100.0e6, 150.0, 10, 1000.0

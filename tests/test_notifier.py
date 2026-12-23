@@ -428,7 +428,8 @@ class TestNotifierAndController(unittest.TestCase):
             self.assertEqual(ctrl.load_state().thermal_step_offset, -1)
             self.assertIn(["nvidia-smi", "-lgc", "300,2550"], commands)
             self.assertIn(["nvidia-smi", "-pl", "150"], commands)
-            self.assertIn(["nvidia-smi", "-lmc", "810,810"], commands)
+            self.assertIn(["nvidia-smi", "-rmc"], commands)
+            self.assertFalse(any("-lmc" in c for c in commands))
             self.assertNotIn(["systemctl", "stop", "gpu-miner.service"], commands)
             self.assertNotIn(["systemctl", "start", "gpu-miner.service"], commands)
 
@@ -678,7 +679,7 @@ class TestNotifierAndController(unittest.TestCase):
                 runner.step(now_ts=1025.0)  # triggers RETUNE -> offset=-1 (2550 MHz)
                 bms = BenchmarkStore(state_path.parent / "benchmarks.json").load()
                 # Old 2700 MHz (130W / 95 TH/s) reading must NOT be written under 2550 MHz key!
-                self.assertNotIn("kryptex_prl_sg@2550:low", bms)
+                self.assertNotIn("kryptex_prl_sg@2550:default", bms)
                 # While stepped down (offset=-1), auto-profit-switch must skip API evaluation
                 fetch_calls = 0
                 runner.step(now_ts=1200.0)

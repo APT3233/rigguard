@@ -216,7 +216,8 @@ class TestConfig(unittest.TestCase):
             cfg = load_config(EXAMPLE_CONFIG, secrets)
 
             prl_prof = cfg.profiles["kryptex_prl_sg"]
-            self.assertEqual(prl_prof.memory_clock_mode, "low")
+            self.assertEqual(prl_prof.memory_clock_mode, "default")
+            self.assertEqual(cfg.profiles["kryptex_qtc_sg"].memory_clock_mode, "low")
             self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", prl_prof.failover_urls)
             self.assertIn("stratum+ssl://prl-us.kryptex.network:8048", prl_prof.failover_urls)
             prl_args = build_krig_args(prl_prof, wallet="krx9a8b7c6d", worker="rig1")
@@ -263,14 +264,18 @@ class TestConfig(unittest.TestCase):
                 '[alerts]\ncooldown_seconds = 300\nzero_hashrate_alert_seconds = 300\n\n'
                 '[profiles.kryptex_prl_sg]\nminer = "krig"\npool_type = "kryptex"\n'
                 'algorithm = "pearl"\ncoin = "pearl"\n'
-                'url = "stratum+ssl://prl-sg.kryptex.network:8048"\npassword = "x"\n',
+                'url = "stratum+ssl://prl-sg.kryptex.network:8048"\npassword = "x"\n\n'
+                '[profiles.kryptex_qtc_sg]\nminer = "krig"\npool_type = "kryptex"\n'
+                'algorithm = "quantus"\ncoin = "quantus"\n'
+                'url = "stratum+ssl://qtc-sg.kryptex.network:8049"\npassword = "x"\n',
                 encoding="utf-8",
             )
             secrets = Path(tmp) / "secrets.env"
             secrets.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
             cfg = load_config(legacy_cfg, secrets)
             self.assertEqual(cfg.gpu.low_mem_clock_mhz, 810)
-            self.assertEqual(cfg.profiles["kryptex_prl_sg"].memory_clock_mode, "low")
+            self.assertEqual(cfg.profiles["kryptex_prl_sg"].memory_clock_mode, "default")
+            self.assertEqual(cfg.profiles["kryptex_qtc_sg"].memory_clock_mode, "low")
             self.assertEqual(cfg.profiles["kryptex_prl_sg"].failover_urls, ())
             self.assertTrue(cfg.thermal.dynamic_throttle_enabled)
             self.assertTrue(cfg.alerts.zero_hashrate_auto_restart)

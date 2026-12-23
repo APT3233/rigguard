@@ -149,9 +149,10 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertEqual(merged.gpu.lock_core_clock_mhz, 1900)
             self.assertEqual(merged.profiles["kryptex_erg_sg"].description, "User custom ERG")
             self.assertEqual(merged.profiles["kryptex_prl_sg"].miner, "krig")
-            self.assertEqual(merged.profiles["kryptex_prl_sg"].memory_clock_mode, "low")
+            self.assertEqual(merged.profiles["kryptex_prl_sg"].memory_clock_mode, "default")
             self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", merged.profiles["kryptex_prl_sg"].failover_urls)
             self.assertEqual(merged.profiles["kryptex_qtc_sg"].miner, "krig")
+            self.assertEqual(merged.profiles["kryptex_qtc_sg"].memory_clock_mode, "low")
             self.assertEqual(stat.S_IMODE(old_cfg.stat().st_mode), 0o600)
 
     def test_cli_pause_resume_unlock_and_switch_flows(self) -> None:
@@ -275,17 +276,17 @@ class TestCliAndSystemd(unittest.TestCase):
             ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=fake)
             ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
 
-            # Switch PRL (low mem) -> CFX (default mem): MUST unlock mem clock (-rmc)
-            rc1 = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_cfx_sg")
+            # Switch PRL (default mem, 15GB VRAM) -> QTC (low mem 810): MUST lock mem clock (-lmc 810,810)
+            rc1 = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_qtc_sg")
             self.assertEqual(rc1, 0)
-            self.assertIn(["nvidia-smi", "-rmc"], fake.commands)
-            self.assertFalse(any("-lmc" in c for c in fake.commands))
+            self.assertIn(["nvidia-smi", "-lmc", "810,810"], fake.commands)
 
-            # Switch CFX -> PRL: MUST lock mem clock (-lmc 810,810)
+            # Switch QTC -> PRL: MUST unlock mem clock (-rmc) so Pearl keeps full GDDR7 bandwidth
             fake.commands.clear()
             rc2 = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_prl_sg")
             self.assertEqual(rc2, 0)
-            self.assertIn(["nvidia-smi", "-lmc", "810,810"], fake.commands)
+            self.assertIn(["nvidia-smi", "-rmc"], fake.commands)
+            self.assertFalse(any("-lmc" in c for c in fake.commands))
 
     def test_cli_auto_switch_toggles_config_atomically_and_status_shows_mem_lock_and_step_down(self) -> None:
         from unittest.mock import patch
@@ -324,10 +325,17 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertEqual(rc_leg, 0)
             self.assertTrue(load_config(legacy_path, secrets_path).profitability.auto_switch_enabled)
 
-            # format_status_report displays active 810 MHz memory lock and stepped-down clock
+            # format_status_report displays active 810 MHz memory lock (on QTC) and stepped-down clock
+            qtc_cfg_path = Path(tmp) / "qtc.toml"
+            qtc_cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_prl_sg"', 'active_profile = "kryptex_qtc_sg"'
+                ),
+                encoding="utf-8",
+            )
             ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
             ctrl.save_state(WatchdogState(mode=MinerMode.MINING, thermal_step_offset=-1))
-            cfg = load_config(cfg_path, secrets_path)
+            cfg = load_config(qtc_cfg_path, secrets_path)
             hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
             gpu = GpuMetrics(71.0, 110.0, 2550, 1500, 16311, 0, 1500)
             nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
