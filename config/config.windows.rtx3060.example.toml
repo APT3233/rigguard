@@ -1,0 +1,107 @@
+[general]
+active_profile = "kryptex_prl_sg"
+poll_interval_seconds = 10
+boot_delay_seconds = 900
+state_file = "C:/ProgramData/gpu-miner/state/state.json"
+miner_log_file = "C:/ProgramData/gpu-miner/logs/miner.log"
+miner_service = "gpu-miner"
+rigel_binary = "C:/ProgramData/gpu-miner/bin/rigel/rigel.exe"
+rigel_version = "1.23.2"
+rigel_sha256 = "0a35d37504e2595f2cd9bb25ae69eae39625be6f0ebbdbaf7427d4c381a7fd79"
+krig_binary = "C:/ProgramData/gpu-miner/bin/krig/krig-miner.exe"
+krig_version = "1.8.2"
+krig_sha256 = "c82155840127270abf9a41c8129a9e3d4559c32a6224982e86b39cafdc6663c4"
+
+[gpu]
+# NVIDIA GeForce RTX 3060 12GB (Ampere sm_86) typical VBIOS range: Min 100W, Default 170W, Max 185W.
+# install.ps1 auto-calibrates min/default/max power limit from your exact card via nvidia-smi.
+min_power_limit_w = 100
+power_limit_w = 125
+default_power_limit_w = 170
+max_power_limit_w = 185
+lock_core_clock_mhz = 1400
+min_core_clock_mhz = 210
+vram_pause_threshold_mib = 3584
+vram_resume_threshold_mib = 2560
+vram_resume_hold_seconds = 60
+
+[thermal]
+nvme_monitoring = true
+gpu_stop_c = 72.0
+gpu_resume_c = 60.0
+nvme_sensor1_stop_c = 83.0
+nvme_sensor1_resume_c = 78.0
+nvme_composite_stop_c = 65.0
+nvme_composite_resume_c = 58.0
+cooldown_seconds = 300
+breaker_max_trips = 3
+breaker_window_seconds = 3600
+max_telemetry_errors = 3
+
+[alerts]
+cooldown_seconds = 300
+zero_hashrate_alert_seconds = 300
+summary_interval_seconds = 21600
+
+[profiles.kryptex_prl_sg]
+miner = "krig"
+pool_type = "kryptex"
+algorithm = "pearl"
+coin = "pearl"
+url = "stratum+ssl://prl-sg.kryptex.network:8048"
+password = "x"
+description = "Kryptex Pool SG - Pearl (KRig 0% fee, TLSv1.3, Auto-BTC, Top #1 RTX 3060)"
+
+[profiles.kryptex_qtc_sg]
+miner = "krig"
+pool_type = "kryptex"
+algorithm = "quantus"
+coin = "quantus"
+url = "stratum+ssl://qtc-sg.kryptex.network:8049"
+password = "x"
+description = "Kryptex Pool SG - Quantus (KRig 0% fee, TLSv1.3, Auto-BTC, Top #2 RTX 3060)"
+
+[profiles.kryptex_cfx_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "octopus"
+coin = "cfx"
+url = "stratum+tcp://cfx-sg.kryptex.network:7027"
+password = "x"
+description = "Kryptex Pool SG - Conflux (Octopus, Auto-BTC, 12GB GDDR6)"
+
+[profiles.kryptex_xel_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "xelishashv3"
+coin = "xel"
+url = "stratum+tcp://xel-sg.kryptex.network:7019"
+password = "x"
+description = "Kryptex Pool SG - Xelis (XelisHashV3, Auto-BTC)"
+
+[profiles.kryptex_erg_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "autolykos2"
+coin = "erg"
+url = "stratum+tcp://erg-sg.kryptex.network:7021"
+password = "x"
+description = "Kryptex Pool SG - Ergo (Autolykos2, Auto-BTC, coolest load)"
+
+[profiles.kryptex_rvn_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "kawpow"
+coin = "rvn"
+url = "stratum+tcp://rvn-sg.kryptex.network:7031"
+password = "x"
+description = "Kryptex Pool SG - Ravencoin (KawPow, Auto-BTC)"
+
+[profiles.2miners_rvn_btc]
+miner = "rigel"
+pool_type = "2miners_btc"
+algorithm = "kawpow"
+coin = "rvn"
+url = "stratum+tcp://rvn.2miners.com:6060"
+password = "x"
+description = "2Miners - Ravencoin with direct BTC payout (use BTC wallet address)"

@@ -1,0 +1,58 @@
+[Unit]
+Description=Isolated NVIDIA GPU Miner (Rigel Blackwell Sandbox)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gpu-miner
+Group=gpu-miner
+Environment=CUDA_CACHE_PATH=/tmp/nv-cache
+EnvironmentFile={{MINER_ENV_PATH}}
+ExecStart={{LAUNCHER_BIN}}
+Restart=on-failure
+RestartSec=15
+StandardOutput=journal
+StandardError=journal
+
+# Filesystem & Privilege Sandboxing (closed-source binary isolation)
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+
+# Explicit NVIDIA GPU Device Whitelist Only
+DevicePolicy=closed
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+DeviceAllow=/dev/nvidia-uvm-tools rw
+DeviceAllow=/dev/nvidia-modeset rw
+
+# Network Isolation: Block localhost, LAN, Docker bridges, Tailscale; allow DNS stub only
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
+IPAddressAllow=127.0.0.53/32 127.0.0.54/32
+
+# Resource Guardrails (0 swap to protect NVMe; 1536M accommodates KRig v1.8.2 + CUDA 13)
+MemoryMax=1536M
+MemorySwapMax=0
+CPUQuota=100%
+TasksMax=64
+Nice=15
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

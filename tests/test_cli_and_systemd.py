@@ -1,0 +1,263 @@
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+
+from minner.cli import (
+    cmd_check_config,
+    cmd_pause,
+    cmd_resume,
+    cmd_status,
+    cmd_switch,
+    cmd_unlock,
+    parse_duration_seconds,
+    render_miner_env,
+    render_miner_service_unit,
+    sync_missing_profiles,
+    write_miner_env,
+)
+from minner.config import load_config
+from minner.controller import HostController
+from minner.policy import MinerMode, WatchdogState
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE_CONFIG = REPO_ROOT / "config" / "config.example.toml"
+EXAMPLE_SECRETS = REPO_ROOT / "config" / "secrets.env.example"
+MINER_UNIT_TMPL = REPO_ROOT / "systemd" / "gpu-miner.service.tmpl"
+WATCHDOG_UNIT_TMPL = REPO_ROOT / "systemd" / "gpu-miner-watchdog.service.tmpl"
+
+
+class FakeRunner:
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+        self.commands.append(cmd)
+        return (0, "", "")
+
+
+class TestCliAndSystemd(unittest.TestCase):
+    def test_parse_duration_seconds(self) -> None:
+        self.assertEqual(parse_duration_seconds("30m"), 1800)
+        self.assertEqual(parse_duration_seconds("2h"), 7200)
+        self.assertEqual(parse_duration_seconds("90s"), 90)
+        with self.assertRaises(ValueError):
+            parse_duration_seconds("abc")
+
+    def test_miner_service_unit_contains_all_hardening_and_dns_allow(self) -> None:
+        rendered = render_miner_service_unit(
+            template_path=MINER_UNIT_TMPL,
+            launcher_binary="/opt/gpu-miner/run-miner.sh",
+            miner_env_path="/etc/gpu-miner/miner.env",
+        )
+        required_directives = [
+            "User=gpu-miner",
+            "Group=gpu-miner",
+            "ExecStart=/opt/gpu-miner/run-miner.sh",
+            "ProtectHome=true",
+            "ProtectSystem=strict",
+            "PrivateTmp=true",
+            "NoNewPrivileges=true",
+            "CapabilityBoundingSet=",
+            "MemoryMax=1536M",
+            "MemorySwapMax=0",
+            "CPUQuota=100%",
+            "DevicePolicy=closed",
+            "DeviceAllow=/dev/nvidia0 rw",
+            "DeviceAllow=/dev/nvidiactl rw",
+            "DeviceAllow=/dev/nvidia-uvm rw",
+            "DeviceAllow=/dev/nvidia-uvm-tools rw",
+            "DeviceAllow=/dev/nvidia-modeset rw",
+            "IPAddressDeny=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10",
+            "IPAddressAllow=127.0.0.53/32 127.0.0.54/32",
+            "Environment=CUDA_CACHE_PATH=/tmp/nv-cache",
+        ]
+        for line in required_directives:
+            self.assertIn(line, rendered, f"Missing security directive: {line}")
+
+        wd_text = WATCHDOG_UNIT_TMPL.read_text(encoding="utf-8")
+        self.assertIn("--miner-env /etc/gpu-miner/miner.env", wd_text)
+        self.assertIn("ProtectSystem=strict", wd_text)
+
+    def test_render_miner_env_excludes_telegram_secrets_and_api_bind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text(
+                "MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n"
+                "TELEGRAM_BOT_TOKEN=secret_token_123\nTELEGRAM_CHAT_ID=777\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(EXAMPLE_CONFIG, secrets)
+            env_text = render_miner_env(cfg)
+            self.assertIn("MINER_BIN=/opt/gpu-miner/rigel/rigel", env_text)
+            self.assertIn("MINER_ARGS=", env_text)
+            self.assertIn("krx9a8b7c6d", env_text)
+            self.assertNotIn("secret_token_123", env_text)
+            self.assertNotIn("--api-bind", env_text)
+            self.assertNotIn("--api-port", env_text)
+
+            # KRig profile renders krig-miner binary and pearl args
+            prl_cfg_path = Path(tmp) / "prl.toml"
+            prl_cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_erg_sg"',
+                    'active_profile = "kryptex_prl_sg"',
+                ),
+                encoding="utf-8",
+            )
+            prl_env = render_miner_env(load_config(prl_cfg_path, secrets))
+            self.assertIn("MINER_BIN=/opt/gpu-miner/krig/krig-miner", prl_env)
+            self.assertIn("--coin pearl", prl_env)
+            self.assertIn("stratum+ssl://prl-sg.kryptex.network:8048", prl_env)
+            self.assertIn("krx9a8b7c6d/rig1", prl_env)
+
+    def test_sync_missing_profiles_preserves_user_settings_and_adds_prl_qtc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = Path(tmp) / "config.toml"
+            old_text = (
+                '[general]\nactive_profile = "kryptex_erg_sg"\npoll_interval_seconds = 10\n'
+                'state_file = "/var/lib/gpu-miner/state.json"\nminer_service = "gpu-miner.service"\n'
+                'rigel_binary = "/opt/gpu-miner/rigel/rigel"\nrigel_version = "1.23.2"\n'
+                'rigel_sha256 = "eae492ffb64aeb4ab4ba7e66631567984a31d5adb1ef547bda6601aee1793f0d"\n\n'
+                '[gpu]\npower_limit_w = 155\ndefault_power_limit_w = 180\nlock_core_clock_mhz = 1900\n'
+                'min_core_clock_mhz = 300\nvram_pause_threshold_mib = 3584\n'
+                'vram_resume_threshold_mib = 2560\nvram_resume_hold_seconds = 60\n\n'
+                '[thermal]\ngpu_stop_c = 72.0\ngpu_resume_c = 60.0\nnvme_sensor1_stop_c = 83.0\n'
+                'nvme_sensor1_resume_c = 78.0\nnvme_composite_stop_c = 65.0\n'
+                'nvme_composite_resume_c = 58.0\ncooldown_seconds = 300\nbreaker_max_trips = 3\n'
+                'breaker_window_seconds = 3600\nmax_telemetry_errors = 3\n\n'
+                '[alerts]\ncooldown_seconds = 300\nzero_hashrate_alert_seconds = 300\n\n'
+                '[profiles.kryptex_erg_sg]\npool_type = "kryptex"\nalgorithm = "autolykos2"\n'
+                'coin = "erg"\nurl = "stratum+tcp://erg-sg.kryptex.network:7021"\npassword = "x"\n'
+                'description = "User custom ERG"\n'
+            )
+            old_cfg.write_text(old_text, encoding="utf-8")
+            added = sync_missing_profiles(old_cfg, EXAMPLE_CONFIG)
+            self.assertIn("kryptex_prl_sg", added)
+            self.assertIn("kryptex_qtc_sg", added)
+            self.assertNotIn("kryptex_erg_sg", added)
+
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            merged = load_config(old_cfg, secrets)
+            self.assertEqual(merged.gpu.power_limit_w, 155)
+            self.assertEqual(merged.gpu.lock_core_clock_mhz, 1900)
+            self.assertEqual(merged.profiles["kryptex_erg_sg"].description, "User custom ERG")
+            self.assertEqual(merged.profiles["kryptex_prl_sg"].miner, "krig")
+            self.assertEqual(merged.profiles["kryptex_qtc_sg"].miner, "krig")
+            self.assertEqual(stat.S_IMODE(old_cfg.stat().st_mode), 0o600)
+
+    def test_cli_pause_resume_unlock_and_switch_flows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text(
+                "MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=apt3233-rtx5060ti\n",
+                encoding="utf-8",
+            )
+            miner_env_path = Path(tmp) / "miner.env"
+            state_path = Path(tmp) / "state.json"
+
+            cfg = load_config(cfg_path, secrets_path)
+            fake = FakeRunner()
+            ctrl = HostController("gpu-miner.service", state_path, runner=fake)
+
+            # Pause with duration
+            rc = cmd_pause(cfg, ctrl, duration="1h", now_ts=1000.0)
+            self.assertEqual(rc, 0)
+            st = ctrl.load_state()
+            self.assertEqual(st.mode, MinerMode.PAUSED_MANUAL)
+            self.assertEqual(st.manual_pause_until, 4600.0)
+            self.assertIn(["nvidia-smi", "-rgc"], fake.commands)
+
+            # Resume succeeds when valid wallet & not locked
+            rc = cmd_resume(cfg, ctrl, miner_env_path=miner_env_path, now_ts=1100.0)
+            self.assertEqual(rc, 0)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.STOPPED)
+            self.assertTrue(miner_env_path.exists())
+
+            # Resume REFUSES when LOCKED_THERMAL
+            ctrl.save_state(
+                WatchdogState(
+                    mode=MinerMode.LOCKED_THERMAL,
+                    thermal_trip_timestamps=[100.0, 200.0, 300.0],
+                    last_reason="tripped 3x",
+                )
+            )
+            rc_locked = cmd_resume(cfg, ctrl, miner_env_path=miner_env_path, now_ts=1200.0)
+            self.assertNotEqual(rc_locked, 0)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.LOCKED_THERMAL)
+
+            # Unlock clears circuit breaker and refreshes miner.env
+            rc_unlock = cmd_unlock(cfg, ctrl, miner_env_path=miner_env_path, now_ts=1300.0)
+            self.assertEqual(rc_unlock, 0)
+            unlocked = ctrl.load_state()
+            self.assertEqual(unlocked.mode, MinerMode.STOPPED)
+            self.assertEqual(unlocked.thermal_trip_timestamps, [])
+
+            # Switch updates config.toml active_profile and miner.env
+            rc_sw = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_rvn_sg")
+            self.assertEqual(rc_sw, 0)
+            updated_cfg = load_config(cfg_path, secrets_path)
+            self.assertEqual(updated_cfg.active_profile, "kryptex_rvn_sg")
+            self.assertIn("rvn-sg.kryptex.network:7031", miner_env_path.read_text(encoding="utf-8"))
+            self.assertEqual(stat.S_IMODE(miner_env_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+
+    def test_cmd_switch_does_not_start_when_paused_or_locked_and_handles_single_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_erg_sg"',
+                    "active_profile = 'kryptex_erg_sg'",
+                ),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            fake = FakeRunner()
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=fake)
+            ctrl.save_state(WatchdogState(mode=MinerMode.LOCKED_THERMAL, last_reason="hot 3x"))
+
+            rc = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_cfx_sg")
+            self.assertEqual(rc, 0)
+            self.assertNotIn(["systemctl", "start", "gpu-miner.service"], fake.commands)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.LOCKED_THERMAL)
+            self.assertEqual(load_config(cfg_path, secrets_path).active_profile, "kryptex_cfx_sg")
+
+    def test_cmd_unlock_refuses_placeholder_wallet_and_write_miner_env_rejects_backslash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cfg = load_config(EXAMPLE_CONFIG, EXAMPLE_SECRETS)
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            ctrl.save_state(WatchdogState(mode=MinerMode.LOCKED_THERMAL))
+            rc = cmd_unlock(bad_cfg, ctrl, miner_env_path=Path(tmp) / "miner.env", now_ts=1000.0)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.LOCKED_THERMAL)
+
+            secrets = Path(tmp) / "secrets_bs.env"
+            secrets.write_text("MINER_WALLET=krx123\\evil\nWORKER_NAME=rig1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                write_miner_env(load_config(EXAMPLE_CONFIG, secrets), Path(tmp) / "miner.env")
+
+    def test_status_and_check_config_handle_invalid_active_profile_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_erg_sg"',
+                    'active_profile = "does_not_exist"',
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path, EXAMPLE_SECRETS)
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            self.assertNotEqual(cmd_check_config(cfg), 0)
+            self.assertEqual(cmd_status(cfg, ctrl), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

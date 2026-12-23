@@ -1,0 +1,239 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from minner.config import load_config
+from minner.controller import HostController, default_command_runner
+from minner.notifier import TelegramNotifier
+from minner.policy import MinerMode, WatchdogState
+from minner.telemetry import GpuMetrics, NvmeTemps
+from minner.watchdog import WatchdogRunner
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CFG = load_config(
+    REPO_ROOT / "config" / "config.example.toml",
+    REPO_ROOT / "config" / "secrets.env.example",
+)
+
+
+class FakeRunner:
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
+    def __call__(self, cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+        self.commands.append(cmd)
+        if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
+            return (0, "", "")
+        if cmd[:2] == ["systemctl", "show"]:
+            return (0, "12345\n", "")
+        return (0, "", "")
+
+
+class TestNotifierAndController(unittest.TestCase):
+    def test_telegram_notifier_is_noop_when_unconfigured(self) -> None:
+        sent: list[str] = []
+        notifier = TelegramNotifier(
+            bot_token="",
+            chat_id="",
+            cooldown_seconds=300,
+            transport=lambda url, payload: sent.append(url),
+        )
+        ok = notifier.send("paused_thermal", "hot!", now_ts=1000.0)
+        self.assertFalse(ok)
+        self.assertEqual(sent, [])
+
+    def test_telegram_notifier_enforces_per_event_cooldown_and_swallows_errors(self) -> None:
+        sent: list[tuple[str, bytes]] = []
+        notifier = TelegramNotifier(
+            bot_token="123:ABC",
+            chat_id="999",
+            cooldown_seconds=300,
+            transport=lambda url, payload: sent.append((url, payload)),
+        )
+        self.assertTrue(notifier.send("paused_thermal", "hot 1", now_ts=1000.0))
+        self.assertFalse(notifier.send("paused_thermal", "hot 2", now_ts=1200.0))
+        self.assertTrue(notifier.send("locked_thermal", "locked", now_ts=1200.0))
+        self.assertTrue(notifier.send("paused_thermal", "hot 3", now_ts=1301.0))
+        self.assertEqual(len(sent), 3)
+
+        def failing_transport(url: str, payload: bytes) -> None:
+            raise OSError("network down")
+
+        bad_notifier = TelegramNotifier("123:ABC", "999", 300, transport=failing_transport)
+        self.assertFalse(bad_notifier.send("paused_thermal", "test", now_ts=2000.0))
+
+    def test_host_controller_tuning_reset_and_atomic_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            fake = FakeRunner()
+            ctrl = HostController(
+                miner_service="gpu-miner.service",
+                state_file=state_path,
+                runner=fake,
+            )
+
+            ctrl.apply_mining_tuning(power_limit_w=150, min_clock_mhz=300, lock_clock_mhz=2000)
+            self.assertIn(["nvidia-smi", "-pm", "1"], fake.commands)
+            self.assertIn(["nvidia-smi", "-pl", "150"], fake.commands)
+            self.assertIn(["nvidia-smi", "-lgc", "300,2000"], fake.commands)
+
+            ctrl.reset_gpu_clocks(default_power_limit_w=180)
+            self.assertIn(["nvidia-smi", "-rgc"], fake.commands)
+            self.assertIn(["nvidia-smi", "-pl", "180"], fake.commands)
+
+            state = WatchdogState(
+                mode=MinerMode.PAUSED_THERMAL,
+                thermal_trip_timestamps=[100.0, 200.0],
+                last_reason="hot",
+                updated_at=200.0,
+            )
+            ctrl.save_state(state)
+            loaded = ctrl.load_state()
+            self.assertEqual(loaded.mode, MinerMode.PAUSED_THERMAL)
+            self.assertEqual(loaded.thermal_trip_timestamps, [100.0, 200.0])
+
+    def test_watchdog_shutdown_always_stops_miner_and_resets_clocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeRunner()
+            ctrl = HostController(
+                miner_service="gpu-miner.service",
+                state_file=Path(tmp) / "state.json",
+                runner=fake,
+            )
+            notifier = TelegramNotifier("", "", 300)
+            runner = WatchdogRunner(cfg=CFG, controller=ctrl, notifier=notifier)
+            runner.shutdown(reason="SIGTERM")
+
+            self.assertIn(["systemctl", "stop", "gpu-miner.service"], fake.commands)
+            self.assertIn(["nvidia-smi", "-rgc"], fake.commands)
+            self.assertIn(["nvidia-smi", "-pl", "180"], fake.commands)
+
+    def test_default_command_runner_catches_oserror_and_timeout(self) -> None:
+        rc, _, err = default_command_runner(["/nonexistent/binary/minner_test"])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(len(err) > 0)
+
+    def test_is_miner_running_inactive_does_not_log_warning(self) -> None:
+        def inactive_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+            return (3, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=inactive_runner)
+            with self.assertNoLogs("minner.controller", level="WARNING"):
+                self.assertFalse(ctrl.is_miner_running())
+
+    def test_watchdog_step_reloads_notifier_writes_miner_env_and_resets_clocks_on_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text(
+                "MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n"
+                "TELEGRAM_BOT_TOKEN=tok:123\nTELEGRAM_CHAT_ID=456\n",
+                encoding="utf-8",
+            )
+            miner_env_path = Path(tmp) / "miner.env"
+            miner_env_path.write_text("RIGEL_ARGS=-u krxXXXXXX\n", encoding="utf-8")
+            state_path = Path(tmp) / "state.json"
+
+            sent_alerts: list[str] = []
+            commands: list[list[str]] = []
+
+            def fail_start_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+                commands.append(cmd)
+                if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
+                    return (3, "", "")
+                if cmd[:2] == ["systemctl", "start"]:
+                    return (1, "", "failed")
+                return (0, "", "")
+
+            ctrl = HostController("gpu-miner.service", state_path, runner=fail_start_runner)
+            ctrl.save_state(WatchdogState(mode=MinerMode.STOPPED))
+            notifier = TelegramNotifier("", "", 300, transport=lambda u, p: sent_alerts.append(u))
+            runner = WatchdogRunner(
+                cfg=CFG,
+                controller=ctrl,
+                notifier=notifier,
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=miner_env_path,
+            )
+
+            safe_gpu = GpuMetrics(50.0, 100.0, 2000, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(46.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.watchdog.read_gpu_metrics", return_value=safe_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="0.0 MH/s"),
+            ):
+                runner.step(now_ts=1000.0)
+
+            # 1. Stale miner.env was regenerated with real wallet before start_miner
+            self.assertIn("krx9a8b7c6d", miner_env_path.read_text(encoding="utf-8"))
+            self.assertNotIn("krxXXXXXX", miner_env_path.read_text(encoding="utf-8"))
+            # 2. Notifier reloaded credentials from secrets.env and sent start_failed alert
+            self.assertTrue(notifier.enabled)
+            self.assertEqual(len(sent_alerts), 1)
+            # 3. Failed start_miner rolled back locked GPU clocks immediately
+            self.assertIn(["nvidia-smi", "-rgc"], commands)
+            self.assertIn(["nvidia-smi", "-pl", "180"], commands)
+
+    def test_watchdog_zero_hashrate_alerts_on_zero_string_and_crash_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sent_keys: list[str] = []
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            state_path = Path(tmp) / "state.json"
+
+            # Simulate crash-loop: is-active returns 3, start returns 0
+            def crash_loop_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+                if cmd[:3] == ["systemctl", "is-active", "--quiet"]:
+                    return (3, "", "")
+                return (0, "", "")
+
+            ctrl = HostController("gpu-miner.service", state_path, runner=crash_loop_runner)
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+
+            class SpyNotifier(TelegramNotifier):
+                def send(self, event_key: str, text: str, now_ts: float | None = None) -> bool:
+                    sent_keys.append(event_key)
+                    return True
+
+            runner = WatchdogRunner(
+                cfg=load_config(cfg_path, secrets_path),
+                controller=ctrl,
+                notifier=SpyNotifier("t", "c", 300),
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=miner_env_path,
+            )
+
+            safe_gpu = GpuMetrics(50.0, 100.0, 2000, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(46.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.watchdog.read_gpu_metrics", return_value=safe_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="0.0 MH/s"),
+            ):
+                runner.step(now_ts=1000.0)
+                runner.step(now_ts=1200.0)
+                runner.step(now_ts=1305.0)
+
+            self.assertIn("zero_hashrate", sent_keys)
+
+
+if __name__ == "__main__":
+    unittest.main()

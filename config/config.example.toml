@@ -1,0 +1,103 @@
+[general]
+active_profile = "kryptex_erg_sg"
+poll_interval_seconds = 10
+boot_delay_seconds = 900
+state_file = "/var/lib/gpu-miner/state.json"
+miner_service = "gpu-miner.service"
+rigel_binary = "/opt/gpu-miner/rigel/rigel"
+rigel_version = "1.23.2"
+rigel_sha256 = "eae492ffb64aeb4ab4ba7e66631567984a31d5adb1ef547bda6601aee1793f0d"
+krig_binary = "/opt/gpu-miner/krig/krig-miner"
+krig_version = "1.8.2"
+krig_sha256 = "7a104c3dba3a41b9787fc43413f0cedaae78dab4284ab856633821161634c01d"
+
+[gpu]
+# RTX 5060 Ti VBIOS verified range: Min 150W, Default 180W, Max 198W.
+# Actual draw (~62-130W depending on algo) is kept mild by locking core clock while mining.
+power_limit_w = 150
+default_power_limit_w = 180
+lock_core_clock_mhz = 2000
+min_core_clock_mhz = 300
+vram_pause_threshold_mib = 3584
+vram_resume_threshold_mib = 2560
+vram_resume_hold_seconds = 60
+
+[thermal]
+gpu_stop_c = 72.0
+gpu_resume_c = 60.0
+nvme_sensor1_stop_c = 83.0
+nvme_sensor1_resume_c = 78.0
+nvme_composite_stop_c = 65.0
+nvme_composite_resume_c = 58.0
+cooldown_seconds = 300
+breaker_max_trips = 3
+breaker_window_seconds = 3600
+max_telemetry_errors = 3
+
+[alerts]
+cooldown_seconds = 300
+zero_hashrate_alert_seconds = 300
+summary_interval_seconds = 21600
+
+[profiles.kryptex_prl_sg]
+miner = "krig"
+pool_type = "kryptex"
+algorithm = "pearl"
+coin = "pearl"
+url = "stratum+ssl://prl-sg.kryptex.network:8048"
+password = "x"
+description = "Kryptex Pool SG - Pearl (KRig 0% fee, TLSv1.3, Auto-BTC, Top #1 RTX 5060 Ti)"
+
+[profiles.kryptex_qtc_sg]
+miner = "krig"
+pool_type = "kryptex"
+algorithm = "quantus"
+coin = "quantus"
+url = "stratum+ssl://qtc-sg.kryptex.network:8049"
+password = "x"
+description = "Kryptex Pool SG - Quantus (KRig 0% fee, TLSv1.3, Auto-BTC, Top #2 RTX 5060 Ti)"
+
+[profiles.kryptex_cfx_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "octopus"
+coin = "cfx"
+url = "stratum+tcp://cfx-sg.kryptex.network:7027"
+password = "x"
+description = "Kryptex Pool SG - Conflux (Octopus, Auto-BTC, leverages 16GB GDDR7)"
+
+[profiles.kryptex_xel_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "xelishashv3"
+coin = "xel"
+url = "stratum+tcp://xel-sg.kryptex.network:7019"
+password = "x"
+description = "Kryptex Pool SG - Xelis (XelisHashV3, Auto-BTC)"
+
+[profiles.kryptex_erg_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "autolykos2"
+coin = "erg"
+url = "stratum+tcp://erg-sg.kryptex.network:7021"
+password = "x"
+description = "Kryptex Pool SG - Ergo (Autolykos2, Auto-BTC, lowest thermal load)"
+
+[profiles.kryptex_rvn_sg]
+miner = "rigel"
+pool_type = "kryptex"
+algorithm = "kawpow"
+coin = "rvn"
+url = "stratum+tcp://rvn-sg.kryptex.network:7031"
+password = "x"
+description = "Kryptex Pool SG - Ravencoin (KawPow, Auto-BTC)"
+
+[profiles.2miners_rvn_btc]
+miner = "rigel"
+pool_type = "2miners_btc"
+algorithm = "kawpow"
+coin = "rvn"
+url = "stratum+tcp://rvn.2miners.com:6060"
+password = "x"
+description = "2Miners - Ravencoin with direct BTC payout (use BTC wallet address)"
