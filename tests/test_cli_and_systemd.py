@@ -264,6 +264,29 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertNotEqual(cmd_check_config(cfg), 0)
             self.assertEqual(cmd_status(cfg, ctrl), 0)
 
+    def test_cmd_switch_prl_to_cfx_unlocks_memory_clock_and_back_relocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            fake = FakeRunner()
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=fake)
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+
+            # Switch PRL (low mem) -> CFX (default mem): MUST unlock mem clock (-rmc)
+            rc1 = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_cfx_sg")
+            self.assertEqual(rc1, 0)
+            self.assertIn(["nvidia-smi", "-rmc"], fake.commands)
+            self.assertFalse(any("-lmc" in c for c in fake.commands))
+
+            # Switch CFX -> PRL: MUST lock mem clock (-lmc 810,810)
+            fake.commands.clear()
+            rc2 = cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_prl_sg")
+            self.assertEqual(rc2, 0)
+            self.assertIn(["nvidia-smi", "-lmc", "810,810"], fake.commands)
+
 
 if __name__ == "__main__":
     unittest.main()

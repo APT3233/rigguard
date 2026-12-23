@@ -29,6 +29,7 @@ from minner.gpu_tiers import (
     GpuPowerTier,
     RTX5060TI_TIERS,
     get_tiers_for_gpu,
+    resolve_target_mem_clock_mhz,
     resolve_tier_for_clock,
     short_gpu_name,
 )
@@ -338,6 +339,7 @@ def cmd_switch(
                 power_limit_w=new_cfg.gpu.power_limit_w,
                 min_clock_mhz=new_cfg.gpu.min_core_clock_mhz,
                 lock_clock_mhz=new_cfg.gpu.lock_core_clock_mhz,
+                lock_mem_clock_mhz=resolve_target_mem_clock_mhz(new_cfg),
             )
             binary_path, miner_args = build_miner_command(new_cfg)
             if controller.start_miner(binary_path=binary_path, args=miner_args):
@@ -422,6 +424,7 @@ def cmd_set_clock(
                 power_limit_w=new_cfg.gpu.power_limit_w,
                 min_clock_mhz=new_cfg.gpu.min_core_clock_mhz,
                 lock_clock_mhz=new_cfg.gpu.lock_core_clock_mhz,
+                lock_mem_clock_mhz=resolve_target_mem_clock_mhz(new_cfg),
             )
             applied_live = True
             controller.save_state(

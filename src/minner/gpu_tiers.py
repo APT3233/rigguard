@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from minner.telemetry import GpuHardwareInfo
+
+if TYPE_CHECKING:
+    from minner.config import AppConfig, PoolProfile
 
 
 @dataclass(frozen=True)
@@ -122,3 +126,16 @@ def resolve_tier_for_clock(clock_mhz: int, hw: GpuHardwareInfo | None = None) ->
         if clock_mhz <= midpoint:
             return tiers[idx]
     return tiers[-1]
+
+
+def resolve_target_mem_clock_mhz(
+    cfg: AppConfig,
+    profile: PoolProfile | None = None,
+) -> int | None:
+    """Return locked memory clock (MHz) for core-bound profiles, or None to use default clocks."""
+    prof = profile if profile is not None else cfg.profiles.get(cfg.active_profile)
+    if prof is None:
+        return None
+    if prof.memory_clock_mode == "low" and cfg.gpu.low_mem_clock_mhz > 0:
+        return cfg.gpu.low_mem_clock_mhz
+    return None

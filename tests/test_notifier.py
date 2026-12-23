@@ -81,6 +81,7 @@ class TestNotifierAndController(unittest.TestCase):
 
             ctrl.reset_gpu_clocks(default_power_limit_w=180)
             self.assertIn(["nvidia-smi", "-rgc"], fake.commands)
+            self.assertIn(["nvidia-smi", "-rmc"], fake.commands)
             self.assertIn(["nvidia-smi", "-pl", "180"], fake.commands)
 
             state = WatchdogState(
@@ -93,6 +94,39 @@ class TestNotifierAndController(unittest.TestCase):
             loaded = ctrl.load_state()
             self.assertEqual(loaded.mode, MinerMode.PAUSED_THERMAL)
             self.assertEqual(loaded.thermal_trip_timestamps, [100.0, 200.0])
+
+    def test_host_controller_locks_and_resets_memory_clock_and_tolerates_unsupported_lmc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            fake = FakeRunner()
+            ctrl = HostController("gpu-miner.service", state_path, runner=fake)
+
+            ok = ctrl.apply_mining_tuning(
+                power_limit_w=150, min_clock_mhz=300, lock_clock_mhz=2000, lock_mem_clock_mhz=810
+            )
+            self.assertTrue(ok)
+            self.assertIn(["nvidia-smi", "-lmc", "810,810"], fake.commands)
+
+            fake.commands.clear()
+            ok2 = ctrl.apply_mining_tuning(
+                power_limit_w=150, min_clock_mhz=300, lock_clock_mhz=2000, lock_mem_clock_mhz=None
+            )
+            self.assertTrue(ok2)
+            self.assertIn(["nvidia-smi", "-rmc"], fake.commands)
+            self.assertFalse(any("-lmc" in c for c in fake.commands))
+
+            # Unsupported -lmc (rc=1) must remain non-fatal when -pm/-pl/-lgc succeed (RF1)
+            def lmc_fail_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+                if "-lmc" in cmd:
+                    return (1, "", "Setting memory clocks is not supported")
+                return (0, "", "")
+
+            ctrl_fail = HostController("gpu-miner.service", state_path, runner=lmc_fail_runner)
+            self.assertTrue(
+                ctrl_fail.apply_mining_tuning(
+                    power_limit_w=150, min_clock_mhz=300, lock_clock_mhz=2000, lock_mem_clock_mhz=810
+                )
+            )
 
     def test_watchdog_shutdown_always_stops_miner_and_resets_clocks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

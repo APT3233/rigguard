@@ -107,16 +107,27 @@ class TestCrossPlatform(unittest.TestCase):
                 runner=fake_runner,
             )
 
-            ok = ctrl.apply_mining_tuning(power_limit_w=125, min_clock_mhz=210, lock_clock_mhz=1400)
+            ok = ctrl.apply_mining_tuning(
+                power_limit_w=125, min_clock_mhz=210, lock_clock_mhz=1400, lock_mem_clock_mhz=810
+            )
             self.assertTrue(ok)
             # Must NOT call Linux-only nvidia-modprobe or nvidia-smi -pm 1
             self.assertNotIn(["nvidia-modprobe", "-u", "-c=0"], commands)
             self.assertNotIn(["nvidia-smi", "-pm", "1"], commands)
             self.assertIn(["nvidia-smi", "-pl", "125"], commands)
             self.assertIn(["nvidia-smi", "-lgc", "210,1400"], commands)
+            self.assertIn(["nvidia-smi", "-lmc", "810,810"], commands)
+
+            commands.clear()
+            ok_unlock = ctrl.apply_mining_tuning(
+                power_limit_w=125, min_clock_mhz=210, lock_clock_mhz=1400, lock_mem_clock_mhz=None
+            )
+            self.assertTrue(ok_unlock)
+            self.assertIn(["nvidia-smi", "-rmc"], commands)
 
             ctrl.reset_gpu_clocks(default_power_limit_w=170)
             self.assertIn(["nvidia-smi", "-rgc"], commands)
+            self.assertIn(["nvidia-smi", "-rmc"], commands)
             self.assertIn(["nvidia-smi", "-pl", "170"], commands)
 
     def test_telegram_cards_display_dynamic_rtx3060_name_and_presets(self) -> None:

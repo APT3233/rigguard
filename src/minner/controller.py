@@ -101,16 +101,22 @@ class HostController:
         power_limit_w: int,
         min_clock_mhz: int,
         lock_clock_mhz: int,
+        lock_mem_clock_mhz: int | None = None,
     ) -> bool:
         self._run(["nvidia-modprobe", "-u", "-c=0"], log_failure=False)
         rc1, _, _ = self._run(["nvidia-smi", "-pm", "1"])
         rc2, _, _ = self._run(["nvidia-smi", "-pl", str(power_limit_w)])
         rc3, _, _ = self._run(["nvidia-smi", "-lgc", f"{min_clock_mhz},{lock_clock_mhz}"])
+        if lock_mem_clock_mhz is not None and lock_mem_clock_mhz > 0:
+            self._run(["nvidia-smi", "-lmc", f"{lock_mem_clock_mhz},{lock_mem_clock_mhz}"])
+        else:
+            self._run(["nvidia-smi", "-rmc"], log_failure=False)
         return rc1 == 0 and rc2 == 0 and rc3 == 0
 
     def reset_gpu_clocks(self, default_power_limit_w: int = 180) -> None:
         smi = resolve_nvidia_smi()
         self._run([smi, "-rgc"])
+        self._run([smi, "-rmc"], log_failure=False)
         self._run([smi, "-pl", str(default_power_limit_w)])
 
     def is_miner_running(self) -> bool:
@@ -200,10 +206,15 @@ class WindowsHostController(HostController):
         power_limit_w: int,
         min_clock_mhz: int,
         lock_clock_mhz: int,
+        lock_mem_clock_mhz: int | None = None,
     ) -> bool:
         smi = resolve_nvidia_smi()
         rc1, _, _ = self._run([smi, "-pl", str(power_limit_w)])
         rc2, _, _ = self._run([smi, "-lgc", f"{min_clock_mhz},{lock_clock_mhz}"])
+        if lock_mem_clock_mhz is not None and lock_mem_clock_mhz > 0:
+            self._run([smi, "-lmc", f"{lock_mem_clock_mhz},{lock_mem_clock_mhz}"])
+        else:
+            self._run([smi, "-rmc"], log_failure=False)
         return rc1 == 0 and rc2 == 0
 
     def _read_pid_file(self) -> int | None:

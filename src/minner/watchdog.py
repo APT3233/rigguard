@@ -14,6 +14,7 @@ import time
 from minner.cli import write_miner_env
 from minner.config import AppConfig, build_miner_command, load_config, validate_live_config
 from minner.controller import HostController, create_controller
+from minner.gpu_tiers import resolve_target_mem_clock_mhz
 from minner.notifier import TelegramNotifier
 from minner.platform_paths import default_paths_for_platform
 from minner.policy import Action, MinerMode, WatchdogState, evaluate_policy
@@ -132,6 +133,7 @@ class WatchdogRunner:
                         power_limit_w=self.cfg.gpu.power_limit_w,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=self.cfg.gpu.lock_core_clock_mhz,
+                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
                     )
                     binary_path, miner_args = build_miner_command(self.cfg)
                     started = self.controller.start_miner(
