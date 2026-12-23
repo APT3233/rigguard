@@ -21,14 +21,20 @@ class TestConfig(unittest.TestCase):
     def test_loads_example_config_and_profiles(self) -> None:
         cfg = load_config(EXAMPLE_CONFIG, EXAMPLE_SECRETS)
         self.assertIsInstance(cfg, AppConfig)
-        self.assertEqual(cfg.active_profile, "kryptex_erg_sg")
+        self.assertEqual(cfg.active_profile, "kryptex_prl_sg")
         self.assertEqual(cfg.gpu.power_limit_w, 150)
         self.assertEqual(cfg.gpu.default_power_limit_w, 180)
         self.assertEqual(cfg.gpu.lock_core_clock_mhz, 2000)
+        self.assertEqual(cfg.gpu.low_mem_clock_mhz, 810)
         self.assertEqual(cfg.thermal.gpu_stop_c, 72.0)
         self.assertEqual(cfg.thermal.nvme_sensor1_stop_c, 83.0)
         self.assertEqual(cfg.thermal.nvme_composite_stop_c, 65.0)
         self.assertEqual(cfg.thermal.breaker_max_trips, 3)
+        self.assertTrue(cfg.thermal.dynamic_throttle_enabled)
+        self.assertTrue(cfg.alerts.zero_hashrate_auto_restart)
+        self.assertEqual(cfg.alerts.zero_hashrate_max_restarts_per_hour, 3)
+        self.assertEqual(cfg.profitability.electricity_cost_usd_per_kwh, 0.0)
+        self.assertFalse(cfg.profitability.auto_switch_enabled)
         self.assertIn("kryptex_prl_sg", cfg.profiles)
         self.assertIn("kryptex_qtc_sg", cfg.profiles)
         self.assertIn("kryptex_erg_sg", cfg.profiles)
@@ -141,7 +147,7 @@ class TestConfig(unittest.TestCase):
 
             # Kryptex username rejected on 2miners_btc profile
             raw_2m = EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                'active_profile = "kryptex_erg_sg"',
+                'active_profile = "kryptex_prl_sg"',
                 'active_profile = "2miners_rvn_btc"',
             )
             cfg_2m = Path(tmp) / "config_2m.toml"
@@ -188,20 +194,88 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(qtc_args[:2], ["--coin", "quantus"])
             self.assertIn("stratum+ssl://qtc-sg.kryptex.network:8049", qtc_args)
 
-            # Dispatch selects krig binary for PRL and rigel binary for ERG
-            raw_prl = EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                'active_profile = "kryptex_erg_sg"',
-                'active_profile = "kryptex_prl_sg"',
-            )
-            prl_cfg_path = Path(tmp) / "prl.toml"
-            prl_cfg_path.write_text(raw_prl, encoding="utf-8")
-            prl_bin, prl_cmd_args = build_miner_command(load_config(prl_cfg_path, secrets))
+            # Dispatch selects krig binary for PRL (default) and rigel binary for ERG
+            prl_bin, prl_cmd_args = build_miner_command(cfg)
             self.assertEqual(str(prl_bin), "/opt/gpu-miner/krig/krig-miner")
             self.assertEqual(prl_cmd_args[:2], ["--coin", "pearl"])
 
-            erg_bin, erg_cmd_args = build_miner_command(cfg)
+            raw_erg = EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                'active_profile = "kryptex_prl_sg"',
+                'active_profile = "kryptex_erg_sg"',
+            )
+            erg_cfg_path = Path(tmp) / "erg.toml"
+            erg_cfg_path.write_text(raw_erg, encoding="utf-8")
+            erg_bin, erg_cmd_args = build_miner_command(load_config(erg_cfg_path, secrets))
             self.assertEqual(str(erg_bin), "/opt/gpu-miner/rigel/rigel")
             self.assertEqual(erg_cmd_args[:2], ["-a", "autolykos2"])
+
+    def test_failover_urls_and_memory_clock_mode_in_args_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            cfg = load_config(EXAMPLE_CONFIG, secrets)
+
+            prl_prof = cfg.profiles["kryptex_prl_sg"]
+            self.assertEqual(prl_prof.memory_clock_mode, "low")
+            self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", prl_prof.failover_urls)
+            self.assertIn("stratum+ssl://prl-us.kryptex.network:8048", prl_prof.failover_urls)
+            prl_args = build_krig_args(prl_prof, wallet="krx9a8b7c6d", worker="rig1")
+            self.assertEqual(prl_args.count("--url"), 3)
+            self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", prl_args)
+            self.assertIn("stratum+ssl://prl-us.kryptex.network:8048", prl_args)
+
+            rvn2m_prof = cfg.profiles["2miners_rvn_btc"]
+            self.assertEqual(rvn2m_prof.memory_clock_mode, "default")
+            rvn2m_args = build_rigel_args(rvn2m_prof, wallet="bc1qexampleaddr", worker="rig1")
+            self.assertEqual(rvn2m_args.count("-o"), 3)
+            self.assertIn("stratum+tcp://asia-rvn.2miners.com:6060", rvn2m_args)
+            self.assertIn("stratum+tcp://us-rvn.2miners.com:6060", rvn2m_args)
+
+            # Unsafe failover URL and invalid memory_clock_mode/low_mem_clock_mhz rejected
+            bad_cfg_path = Path(tmp) / "bad.toml"
+            bad_text = (
+                EXAMPLE_CONFIG.read_text(encoding="utf-8")
+                .replace("low_mem_clock_mhz = 810", "low_mem_clock_mhz = 200")
+                .replace(
+                    'stratum+ssl://prl-eu.kryptex.network:8048',
+                    'stratum+ssl://prl-eu.kryptex.network:8048;rm -rf /',
+                )
+            )
+            bad_cfg_path.write_text(bad_text, encoding="utf-8")
+            errors = validate_live_config(load_config(bad_cfg_path, secrets))
+            self.assertTrue(any("low_mem_clock_mhz" in e for e in errors), f"Got: {errors}")
+            self.assertTrue(any("failover" in e.lower() for e in errors), f"Got: {errors}")
+
+    def test_legacy_config_without_new_sections_loads_with_safe_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_cfg = Path(tmp) / "legacy.toml"
+            legacy_cfg.write_text(
+                '[general]\nactive_profile = "kryptex_prl_sg"\npoll_interval_seconds = 10\n'
+                'rigel_version = "1.23.2"\n'
+                'rigel_sha256 = "eae492ffb64aeb4ab4ba7e66631567984a31d5adb1ef547bda6601aee1793f0d"\n\n'
+                '[gpu]\npower_limit_w = 150\ndefault_power_limit_w = 180\nlock_core_clock_mhz = 2000\n'
+                'min_core_clock_mhz = 300\nvram_pause_threshold_mib = 3584\n'
+                'vram_resume_threshold_mib = 2560\nvram_resume_hold_seconds = 60\n\n'
+                '[thermal]\ngpu_stop_c = 72.0\ngpu_resume_c = 60.0\nnvme_sensor1_stop_c = 83.0\n'
+                'nvme_sensor1_resume_c = 78.0\nnvme_composite_stop_c = 65.0\n'
+                'nvme_composite_resume_c = 58.0\ncooldown_seconds = 300\nbreaker_max_trips = 3\n'
+                'breaker_window_seconds = 3600\nmax_telemetry_errors = 3\n\n'
+                '[alerts]\ncooldown_seconds = 300\nzero_hashrate_alert_seconds = 300\n\n'
+                '[profiles.kryptex_prl_sg]\nminer = "krig"\npool_type = "kryptex"\n'
+                'algorithm = "pearl"\ncoin = "pearl"\n'
+                'url = "stratum+ssl://prl-sg.kryptex.network:8048"\npassword = "x"\n',
+                encoding="utf-8",
+            )
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            cfg = load_config(legacy_cfg, secrets)
+            self.assertEqual(cfg.gpu.low_mem_clock_mhz, 810)
+            self.assertEqual(cfg.profiles["kryptex_prl_sg"].memory_clock_mode, "low")
+            self.assertEqual(cfg.profiles["kryptex_prl_sg"].failover_urls, ())
+            self.assertTrue(cfg.thermal.dynamic_throttle_enabled)
+            self.assertTrue(cfg.alerts.zero_hashrate_auto_restart)
+            self.assertFalse(cfg.profitability.auto_switch_enabled)
+            self.assertEqual(validate_live_config(cfg), [])
 
 
 if __name__ == "__main__":

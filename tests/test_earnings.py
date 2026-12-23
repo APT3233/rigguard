@@ -172,7 +172,15 @@ class TestEarnings(unittest.TestCase):
             self.assertLess(top_3060.coins[0].est_daily_usd, top_5060.coins[0].est_daily_usd)
 
             # Stale cross-coin hashrate (e.g. 94 TH/s PRL log line right after switching to ERG) must be ignored
-            cfg_erg = load_config(EXAMPLE_CONFIG, secrets_path)
+            erg_cfg_path = Path(tmp) / "erg.toml"
+            erg_cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_prl_sg"',
+                    'active_profile = "kryptex_erg_sg"',
+                ),
+                encoding="utf-8",
+            )
+            cfg_erg = load_config(erg_cfg_path, secrets_path)
             top_stale = fetch_top_profitable_coins(
                 cfg=cfg_erg,
                 hw=hw_5060,

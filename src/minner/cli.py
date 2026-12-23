@@ -128,9 +128,12 @@ def sync_missing_profiles(config_path: Path, example_config_path: Path) -> list[
             continue
         added.append(name)
         lines = [f"[profiles.{name}]"]
-        for key in ("miner", "pool_type", "algorithm", "coin", "url", "password", "description"):
+        for key in ("miner", "pool_type", "algorithm", "coin", "url", "memory_clock_mode", "password", "description"):
             if key in pdata:
                 lines.append(f"{key} = {_toml_str(str(pdata[key]))}")
+        if isinstance(pdata.get("failover_urls"), list) and pdata["failover_urls"]:
+            arr = ", ".join(_toml_str(str(u)) for u in pdata["failover_urls"])
+            lines.append(f"failover_urls = [{arr}]")
         blocks.append("\n".join(lines))
 
     if blocks:
@@ -582,6 +585,14 @@ def cmd_check_config(cfg: AppConfig) -> int:
         except OSError as exc:
             all_ok = False
             print(f"Pool DNS Check       : FAIL ({host}:{port} -> {exc})")
+        for idx, f_url in enumerate(prof.failover_urls, start=1):
+            fp = urlparse(f_url)
+            fh, fport = fp.hostname or "", fp.port or 0
+            try:
+                socket.getaddrinfo(fh, fport, type=socket.SOCK_STREAM)
+                print(f"Failover DNS #{idx}      : OK ({fh}:{fport})")
+            except OSError as exc:
+                print(f"Failover DNS #{idx}      : WARN ({fh}:{fport} -> {exc})")
 
     hw = read_gpu_hardware_info()
     if hw is not None:

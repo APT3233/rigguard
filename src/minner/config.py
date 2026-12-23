@@ -24,6 +24,9 @@ WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 SAFE_ARG_RE = re.compile(r"^[^\s\\'\";`$|&<>()\x00-\x1f]+$")
 SAFE_PATH_RE = re.compile(r"^[^\r\n\x00'\";`$|&<>()]+$")
 SUPPORTED_MINERS = {"rigel", "krig"}
+CORE_BOUND_ALGORITHMS = {"pearl", "quantus"}
+VALID_MEMORY_CLOCK_MODES = {"default", "low"}
+DEFAULT_LOW_MEM_CLOCK_MHZ = 810
 RIGEL_COIN_ALGOS = {
     "autolykos2": {"erg"},
     "kawpow": {"rvn", "quai", "xna", "neox"},
@@ -45,6 +48,7 @@ class GpuConfig:
     vram_resume_hold_seconds: int
     min_power_limit_w: int = VBIOS_MIN_POWER_LIMIT_W
     max_power_limit_w: int = VBIOS_MAX_POWER_LIMIT_W
+    low_mem_clock_mhz: int = DEFAULT_LOW_MEM_CLOCK_MHZ
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,11 @@ class ThermalConfig:
     breaker_window_seconds: int
     max_telemetry_errors: int
     nvme_monitoring: bool = True
+    dynamic_throttle_enabled: bool = True
+    soft_throttle_margin_c: float = 2.0
+    soft_throttle_hold_seconds: int = 20
+    step_up_margin_c: float = 8.0
+    step_up_hold_seconds: int = 600
 
 
 @dataclass(frozen=True)
@@ -67,6 +76,21 @@ class AlertsConfig:
     cooldown_seconds: int
     zero_hashrate_alert_seconds: int
     summary_interval_seconds: int = 21600
+    zero_hashrate_auto_restart: bool = True
+    zero_hashrate_max_restarts_per_hour: int = 3
+
+
+@dataclass(frozen=True)
+class ProfitabilityConfig:
+    electricity_cost_usd_per_kwh: float = 0.0
+    usd_to_vnd: float = 25500.0
+    auto_switch_enabled: bool = False
+    check_interval_seconds: int = 1800
+    min_gain_percent: float = 12.0
+    confirm_checks: int = 2
+    min_dwell_seconds: int = 3600
+    min_net_profit_usd_per_day: float = 0.0
+    allowed_profiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -79,6 +103,8 @@ class PoolProfile:
     password: str
     description: str
     miner: str = "rigel"
+    failover_urls: tuple[str, ...] = ()
+    memory_clock_mode: str = "default"
 
 
 @dataclass(frozen=True)
@@ -108,6 +134,7 @@ class AppConfig:
     profiles: dict[str, PoolProfile]
     secrets: SecretsConfig
     boot_delay_seconds: int = DEFAULT_BOOT_DELAY_SECONDS
+    profitability: ProfitabilityConfig = ProfitabilityConfig()
 
     @property
     def current_profile(self) -> PoolProfile:
@@ -142,20 +169,39 @@ def load_config(config_path: Path, secrets_path: Path) -> AppConfig:
     gpu_raw = raw["gpu"]
     thermal_raw = raw["thermal"]
     alerts_raw = raw["alerts"]
+    prof_raw = raw.get("profitability", {})
     profiles_raw = raw["profiles"]
 
     profiles: dict[str, PoolProfile] = {}
     for name, pdata in profiles_raw.items():
+        algo = str(pdata["algorithm"])
+        raw_failovers = pdata.get("failover_urls", [])
+        failovers = (
+            tuple(str(u).strip() for u in raw_failovers if str(u).strip())
+            if isinstance(raw_failovers, list)
+            else ()
+        )
+        default_mem_mode = "low" if algo.strip().lower() in CORE_BOUND_ALGORITHMS else "default"
+        mem_mode = str(pdata.get("memory_clock_mode", default_mem_mode)).strip().lower()
         profiles[name] = PoolProfile(
             name=name,
             miner=str(pdata.get("miner", "rigel")).strip().lower(),
             pool_type=str(pdata["pool_type"]),
-            algorithm=str(pdata["algorithm"]),
+            algorithm=algo,
             coin=str(pdata.get("coin", "")),
             url=str(pdata["url"]),
             password=str(pdata.get("password", "x")),
             description=str(pdata.get("description", "")),
+            failover_urls=failovers,
+            memory_clock_mode=mem_mode,
         )
+
+    raw_allowed = prof_raw.get("allowed_profiles", [])
+    allowed_profiles = (
+        tuple(str(p).strip() for p in raw_allowed if str(p).strip())
+        if isinstance(raw_allowed, list)
+        else ()
+    )
 
     env = parse_env_file(secrets_path)
     secrets = SecretsConfig(
@@ -188,6 +234,7 @@ def load_config(config_path: Path, secrets_path: Path) -> AppConfig:
             vram_pause_threshold_mib=int(gpu_raw["vram_pause_threshold_mib"]),
             vram_resume_threshold_mib=int(gpu_raw["vram_resume_threshold_mib"]),
             vram_resume_hold_seconds=int(gpu_raw["vram_resume_hold_seconds"]),
+            low_mem_clock_mhz=int(gpu_raw.get("low_mem_clock_mhz", DEFAULT_LOW_MEM_CLOCK_MHZ)),
         ),
         thermal=ThermalConfig(
             gpu_stop_c=float(thermal_raw["gpu_stop_c"]),
@@ -201,11 +248,31 @@ def load_config(config_path: Path, secrets_path: Path) -> AppConfig:
             breaker_window_seconds=int(thermal_raw["breaker_window_seconds"]),
             max_telemetry_errors=int(thermal_raw["max_telemetry_errors"]),
             nvme_monitoring=bool(thermal_raw.get("nvme_monitoring", True)),
+            dynamic_throttle_enabled=bool(thermal_raw.get("dynamic_throttle_enabled", True)),
+            soft_throttle_margin_c=float(thermal_raw.get("soft_throttle_margin_c", 2.0)),
+            soft_throttle_hold_seconds=int(thermal_raw.get("soft_throttle_hold_seconds", 20)),
+            step_up_margin_c=float(thermal_raw.get("step_up_margin_c", 8.0)),
+            step_up_hold_seconds=int(thermal_raw.get("step_up_hold_seconds", 600)),
         ),
         alerts=AlertsConfig(
             cooldown_seconds=int(alerts_raw["cooldown_seconds"]),
             zero_hashrate_alert_seconds=int(alerts_raw["zero_hashrate_alert_seconds"]),
             summary_interval_seconds=int(alerts_raw.get("summary_interval_seconds", 21600)),
+            zero_hashrate_auto_restart=bool(alerts_raw.get("zero_hashrate_auto_restart", True)),
+            zero_hashrate_max_restarts_per_hour=int(
+                alerts_raw.get("zero_hashrate_max_restarts_per_hour", 3)
+            ),
+        ),
+        profitability=ProfitabilityConfig(
+            electricity_cost_usd_per_kwh=float(prof_raw.get("electricity_cost_usd_per_kwh", 0.0)),
+            usd_to_vnd=float(prof_raw.get("usd_to_vnd", 25500.0)),
+            auto_switch_enabled=bool(prof_raw.get("auto_switch_enabled", False)),
+            check_interval_seconds=int(prof_raw.get("check_interval_seconds", 1800)),
+            min_gain_percent=float(prof_raw.get("min_gain_percent", 12.0)),
+            confirm_checks=int(prof_raw.get("confirm_checks", 2)),
+            min_dwell_seconds=int(prof_raw.get("min_dwell_seconds", 3600)),
+            min_net_profit_usd_per_day=float(prof_raw.get("min_net_profit_usd_per_day", 0.0)),
+            allowed_profiles=allowed_profiles,
         ),
         profiles=profiles,
         secrets=secrets,
@@ -241,6 +308,16 @@ def validate_live_config(cfg: AppConfig) -> list[str]:
     if profile is not None:
         if not SAFE_ARG_RE.match(profile.url):
             errors.append(f"Profile '{profile.name}' url contains disallowed characters")
+        for f_url in profile.failover_urls:
+            if not SAFE_ARG_RE.match(f_url):
+                errors.append(
+                    f"Profile '{profile.name}' failover_urls entry contains disallowed characters"
+                )
+        if profile.memory_clock_mode not in VALID_MEMORY_CLOCK_MODES:
+            errors.append(
+                f"Profile '{profile.name}' memory_clock_mode={profile.memory_clock_mode!r} "
+                f"not in {sorted(VALID_MEMORY_CLOCK_MODES)}"
+            )
         if profile.password and not SAFE_ARG_RE.match(profile.password):
             errors.append(f"Profile '{profile.name}' password contains disallowed characters")
 
@@ -267,6 +344,9 @@ def validate_live_config(cfg: AppConfig) -> list[str]:
 
     if cfg.gpu.lock_core_clock_mhz <= cfg.gpu.min_core_clock_mhz:
         errors.append("gpu.lock_core_clock_mhz must be greater than gpu.min_core_clock_mhz")
+
+    if cfg.gpu.low_mem_clock_mhz != 0 and not (400 <= cfg.gpu.low_mem_clock_mhz <= 3000):
+        errors.append("gpu.low_mem_clock_mhz must be 0 (disabled) or within [400, 3000] MHz")
 
     if cfg.gpu.vram_resume_threshold_mib >= cfg.gpu.vram_pause_threshold_mib:
         errors.append(
@@ -295,6 +375,31 @@ def validate_live_config(cfg: AppConfig) -> list[str]:
     if cfg.thermal.max_telemetry_errors < 1:
         errors.append("thermal.max_telemetry_errors must be >= 1")
 
+    if cfg.thermal.soft_throttle_margin_c < 0.0:
+        errors.append("thermal.soft_throttle_margin_c must be >= 0")
+    if cfg.thermal.soft_throttle_hold_seconds < 0:
+        errors.append("thermal.soft_throttle_hold_seconds must be >= 0")
+    if cfg.thermal.step_up_margin_c <= cfg.thermal.soft_throttle_margin_c:
+        errors.append("thermal.step_up_margin_c must be strictly greater than thermal.soft_throttle_margin_c")
+    if cfg.thermal.step_up_hold_seconds < 0:
+        errors.append("thermal.step_up_hold_seconds must be >= 0")
+
+    if cfg.alerts.zero_hashrate_max_restarts_per_hour < 0:
+        errors.append("alerts.zero_hashrate_max_restarts_per_hour must be >= 0")
+
+    if cfg.profitability.electricity_cost_usd_per_kwh < 0.0:
+        errors.append("profitability.electricity_cost_usd_per_kwh must be >= 0")
+    if cfg.profitability.usd_to_vnd <= 0.0:
+        errors.append("profitability.usd_to_vnd must be > 0")
+    if cfg.profitability.check_interval_seconds < 60:
+        errors.append("profitability.check_interval_seconds must be >= 60")
+    if cfg.profitability.min_gain_percent < 0.0:
+        errors.append("profitability.min_gain_percent must be >= 0")
+    if cfg.profitability.confirm_checks < 1:
+        errors.append("profitability.confirm_checks must be >= 1")
+    if cfg.profitability.min_dwell_seconds < 0:
+        errors.append("profitability.min_dwell_seconds must be >= 0")
+
     return errors
 
 
@@ -304,10 +409,11 @@ def build_rigel_args(profile: PoolProfile, wallet: str, worker: str) -> list[str
     supported_coins = RIGEL_COIN_ALGOS.get(profile.algorithm.lower(), set())
     if profile.coin and profile.coin.lower() in supported_coins:
         args.extend(["--coin", profile.coin.lower()])
+    args.extend(["-o", profile.url])
+    for failover in profile.failover_urls:
+        args.extend(["-o", failover])
     args.extend(
         [
-            "-o",
-            profile.url,
             "-u",
             wallet,
             "-w",
@@ -332,12 +438,18 @@ def build_krig_args(profile: PoolProfile, wallet: str, worker: str) -> list[str]
         coin,
         "--url",
         profile.url,
-        "--user",
-        f"{wallet}/{worker}",
-        "--no-rocm",
-        "--no-intel",
-        "--no-tui",
     ]
+    for failover in profile.failover_urls:
+        args.extend(["--url", failover])
+    args.extend(
+        [
+            "--user",
+            f"{wallet}/{worker}",
+            "--no-rocm",
+            "--no-intel",
+            "--no-tui",
+        ]
+    )
     if profile.password:
         args.extend(["--password", profile.password])
     return args

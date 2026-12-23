@@ -1,5 +1,5 @@
 [general]
-active_profile = "kryptex_erg_sg"
+active_profile = "kryptex_prl_sg"
 poll_interval_seconds = 10
 boot_delay_seconds = 900
 state_file = "/var/lib/gpu-miner/state.json"
@@ -18,6 +18,7 @@ power_limit_w = 150
 default_power_limit_w = 180
 lock_core_clock_mhz = 2000
 min_core_clock_mhz = 300
+low_mem_clock_mhz = 810
 vram_pause_threshold_mib = 3584
 vram_resume_threshold_mib = 2560
 vram_resume_hold_seconds = 60
@@ -33,11 +34,29 @@ cooldown_seconds = 300
 breaker_max_trips = 3
 breaker_window_seconds = 3600
 max_telemetry_errors = 3
+dynamic_throttle_enabled = true
+soft_throttle_margin_c = 2.0
+soft_throttle_hold_seconds = 20
+step_up_margin_c = 8.0
+step_up_hold_seconds = 600
 
 [alerts]
 cooldown_seconds = 300
 zero_hashrate_alert_seconds = 300
 summary_interval_seconds = 21600
+zero_hashrate_auto_restart = true
+zero_hashrate_max_restarts_per_hour = 3
+
+[profitability]
+electricity_cost_usd_per_kwh = 0.0
+usd_to_vnd = 25500.0
+auto_switch_enabled = false
+check_interval_seconds = 1800
+min_gain_percent = 12.0
+confirm_checks = 2
+min_dwell_seconds = 3600
+min_net_profit_usd_per_day = 0.0
+allowed_profiles = []
 
 [profiles.kryptex_prl_sg]
 miner = "krig"
@@ -45,6 +64,8 @@ pool_type = "kryptex"
 algorithm = "pearl"
 coin = "pearl"
 url = "stratum+ssl://prl-sg.kryptex.network:8048"
+failover_urls = ["stratum+ssl://prl-eu.kryptex.network:8048", "stratum+ssl://prl-us.kryptex.network:8048"]
+memory_clock_mode = "low"
 password = "x"
 description = "Kryptex Pool SG - Pearl (KRig 0% fee, TLSv1.3, Auto-BTC, Top #1 RTX 5060 Ti)"
 
@@ -54,6 +75,8 @@ pool_type = "kryptex"
 algorithm = "quantus"
 coin = "quantus"
 url = "stratum+ssl://qtc-sg.kryptex.network:8049"
+failover_urls = ["stratum+ssl://qtc-eu.kryptex.network:8049", "stratum+ssl://qtc-us.kryptex.network:8049"]
+memory_clock_mode = "low"
 password = "x"
 description = "Kryptex Pool SG - Quantus (KRig 0% fee, TLSv1.3, Auto-BTC, Top #2 RTX 5060 Ti)"
 
@@ -63,6 +86,7 @@ pool_type = "kryptex"
 algorithm = "octopus"
 coin = "cfx"
 url = "stratum+tcp://cfx-sg.kryptex.network:7027"
+memory_clock_mode = "default"
 password = "x"
 description = "Kryptex Pool SG - Conflux (Octopus, Auto-BTC, leverages 16GB GDDR7)"
 
@@ -72,6 +96,7 @@ pool_type = "kryptex"
 algorithm = "xelishashv3"
 coin = "xel"
 url = "stratum+tcp://xel-sg.kryptex.network:7019"
+memory_clock_mode = "default"
 password = "x"
 description = "Kryptex Pool SG - Xelis (XelisHashV3, Auto-BTC)"
 
@@ -81,6 +106,7 @@ pool_type = "kryptex"
 algorithm = "autolykos2"
 coin = "erg"
 url = "stratum+tcp://erg-sg.kryptex.network:7021"
+memory_clock_mode = "default"
 password = "x"
 description = "Kryptex Pool SG - Ergo (Autolykos2, Auto-BTC, lowest thermal load)"
 
@@ -90,6 +116,7 @@ pool_type = "kryptex"
 algorithm = "kawpow"
 coin = "rvn"
 url = "stratum+tcp://rvn-sg.kryptex.network:7031"
+memory_clock_mode = "default"
 password = "x"
 description = "Kryptex Pool SG - Ravencoin (KawPow, Auto-BTC)"
 
@@ -99,5 +126,7 @@ pool_type = "2miners_btc"
 algorithm = "kawpow"
 coin = "rvn"
 url = "stratum+tcp://rvn.2miners.com:6060"
+failover_urls = ["stratum+tcp://asia-rvn.2miners.com:6060", "stratum+tcp://us-rvn.2miners.com:6060"]
+memory_clock_mode = "default"
 password = "x"
 description = "2Miners - Ravencoin with direct BTC payout (use BTC wallet address)"

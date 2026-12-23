@@ -89,28 +89,32 @@ class TestCliAndSystemd(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = load_config(EXAMPLE_CONFIG, secrets)
-            env_text = render_miner_env(cfg)
+            prl_env = render_miner_env(cfg)
+            self.assertIn("MINER_BIN=/opt/gpu-miner/krig/krig-miner", prl_env)
+            self.assertIn("MINER_ARGS=", prl_env)
+            self.assertIn("--coin pearl", prl_env)
+            self.assertIn("stratum+ssl://prl-sg.kryptex.network:8048", prl_env)
+            self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", prl_env)
+            self.assertIn("krx9a8b7c6d/rig1", prl_env)
+            self.assertNotIn("secret_token_123", prl_env)
+            self.assertNotIn("--api-bind", prl_env)
+            self.assertNotIn("--api-port", prl_env)
+
+            # Rigel profile renders rigel binary and autolykos2 args
+            erg_cfg_path = Path(tmp) / "erg.toml"
+            erg_cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    'active_profile = "kryptex_prl_sg"',
+                    'active_profile = "kryptex_erg_sg"',
+                ),
+                encoding="utf-8",
+            )
+            env_text = render_miner_env(load_config(erg_cfg_path, secrets))
             self.assertIn("MINER_BIN=/opt/gpu-miner/rigel/rigel", env_text)
-            self.assertIn("MINER_ARGS=", env_text)
             self.assertIn("krx9a8b7c6d", env_text)
             self.assertNotIn("secret_token_123", env_text)
             self.assertNotIn("--api-bind", env_text)
             self.assertNotIn("--api-port", env_text)
-
-            # KRig profile renders krig-miner binary and pearl args
-            prl_cfg_path = Path(tmp) / "prl.toml"
-            prl_cfg_path.write_text(
-                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                    'active_profile = "kryptex_erg_sg"',
-                    'active_profile = "kryptex_prl_sg"',
-                ),
-                encoding="utf-8",
-            )
-            prl_env = render_miner_env(load_config(prl_cfg_path, secrets))
-            self.assertIn("MINER_BIN=/opt/gpu-miner/krig/krig-miner", prl_env)
-            self.assertIn("--coin pearl", prl_env)
-            self.assertIn("stratum+ssl://prl-sg.kryptex.network:8048", prl_env)
-            self.assertIn("krx9a8b7c6d/rig1", prl_env)
 
     def test_sync_missing_profiles_preserves_user_settings_and_adds_prl_qtc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,6 +149,8 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertEqual(merged.gpu.lock_core_clock_mhz, 1900)
             self.assertEqual(merged.profiles["kryptex_erg_sg"].description, "User custom ERG")
             self.assertEqual(merged.profiles["kryptex_prl_sg"].miner, "krig")
+            self.assertEqual(merged.profiles["kryptex_prl_sg"].memory_clock_mode, "low")
+            self.assertIn("stratum+ssl://prl-eu.kryptex.network:8048", merged.profiles["kryptex_prl_sg"].failover_urls)
             self.assertEqual(merged.profiles["kryptex_qtc_sg"].miner, "krig")
             self.assertEqual(stat.S_IMODE(old_cfg.stat().st_mode), 0o600)
 
@@ -211,8 +217,8 @@ class TestCliAndSystemd(unittest.TestCase):
             cfg_path = Path(tmp) / "config.toml"
             cfg_path.write_text(
                 EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                    'active_profile = "kryptex_erg_sg"',
-                    "active_profile = 'kryptex_erg_sg'",
+                    'active_profile = "kryptex_prl_sg"',
+                    "active_profile = 'kryptex_prl_sg'",
                 ),
                 encoding="utf-8",
             )
@@ -248,7 +254,7 @@ class TestCliAndSystemd(unittest.TestCase):
             cfg_path = Path(tmp) / "config.toml"
             cfg_path.write_text(
                 EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                    'active_profile = "kryptex_erg_sg"',
+                    'active_profile = "kryptex_prl_sg"',
                     'active_profile = "does_not_exist"',
                 ),
                 encoding="utf-8",
