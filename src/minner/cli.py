@@ -16,6 +16,7 @@ import time
 import tomllib
 from urllib.parse import urlparse
 
+from minner.benchmarks import BenchmarkStore
 from minner.config import (
     AppConfig,
     SAFE_ARG_RE,
@@ -29,6 +30,7 @@ from minner.gpu_tiers import (
     GpuPowerTier,
     RTX5060TI_TIERS,
     get_tiers_for_gpu,
+    resolve_effective_tuning,
     resolve_target_mem_clock_mhz,
     resolve_tier_for_clock,
     short_gpu_name,
@@ -58,6 +60,8 @@ GPU_STOP_LINE_RE = re.compile(r"^(\s*gpu_stop_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.
 GPU_RESUME_LINE_RE = re.compile(r"^(\s*gpu_resume_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
 NVME_S1_STOP_LINE_RE = re.compile(r"^(\s*nvme_sensor1_stop_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
 NVME_S1_RESUME_LINE_RE = re.compile(r"^(\s*nvme_sensor1_resume_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
+AUTO_SWITCH_LINE_RE = re.compile(r"^(\s*auto_switch_enabled\s*=\s*)(?:true|false)", re.MULTILINE | re.IGNORECASE)
+PROFITABILITY_SECTION_RE = re.compile(r"^(\s*\[profitability\]\s*\n)", re.MULTILINE)
 SAFE_CLOCK_MIN_MHZ = 900
 SAFE_CLOCK_MAX_MHZ = 3000
 
@@ -471,6 +475,34 @@ def cmd_set_clock(
     )
 
 
+def cmd_set_auto_switch(
+    config_path: Path,
+    secrets_path: Path,
+    enabled: bool,
+) -> tuple[int, str]:
+    """Toggle profitability.auto_switch_enabled atomically in config.toml."""
+    val_str = "true" if enabled else "false"
+    raw = config_path.read_text(encoding="utf-8-sig")
+    updated, count = AUTO_SWITCH_LINE_RE.subn(rf"\g<1>{val_str}", raw, count=1)
+    if count == 0:
+        updated, sec_count = PROFITABILITY_SECTION_RE.subn(
+            rf"\g<1>auto_switch_enabled = {val_str}\n", raw, count=1
+        )
+        if sec_count == 0:
+            sep = "\n\n" if raw.endswith("\n") else "\n\n"
+            updated = raw.rstrip() + sep + f"[profitability]\nauto_switch_enabled = {val_str}\n"
+    _atomic_write_0600(config_path, updated)
+    cfg = load_config(config_path, secrets_path)
+    state_lbl = "ENABLED" if cfg.profitability.auto_switch_enabled else "DISABLED"
+    return (
+        0,
+        f"OK: Auto-profit-switch {state_lbl} "
+        f"(gain >= {cfg.profitability.min_gain_percent:.0f}%, "
+        f"confirm {cfg.profitability.confirm_checks}x, "
+        f"dwell {cfg.profitability.min_dwell_seconds // 60}m).",
+    )
+
+
 def format_status_report(cfg: AppConfig, controller: HostController) -> str:
     state = controller.load_state()
     miner_active = controller.is_miner_running()
@@ -531,9 +563,17 @@ def format_status_report(cfg: AppConfig, controller: HostController) -> str:
         lines.append(f"Pause Until    : {dt.strftime('%Y-%m-%d %H:%M:%S %Z')}")
 
     if gpu is not None:
+        eff_clk, eff_pl, _ = resolve_effective_tuning(cfg, state.thermal_step_offset, hw)
+        mem_lock = resolve_target_mem_clock_mhz(cfg, prof)
+        step_note = (
+            f" -> effective {eff_clk} MHz / {eff_pl}W (step {state.thermal_step_offset})"
+            if state.thermal_step_offset < 0
+            else ""
+        )
+        mem_note = f" | Mem Lock {mem_lock} MHz" if mem_lock is not None else ""
         lines.append(
             f"GPU ({gpu_name}) : {gpu.temp_c:.1f}C (stop {cfg.thermal.gpu_stop_c:.0f}C) | "
-            f"{gpu.power_w:.1f}W | {gpu.graphics_mhz} MHz (lock {cfg.gpu.lock_core_clock_mhz} MHz)"
+            f"{gpu.power_w:.1f}W | {gpu.graphics_mhz} MHz (lock {cfg.gpu.lock_core_clock_mhz} MHz{step_note}){mem_note}"
         )
         lines.append(
             f"GPU VRAM       : total={gpu.total_vram_mib} MiB | miner={gpu.miner_vram_mib} MiB | "
@@ -541,6 +581,13 @@ def format_status_report(cfg: AppConfig, controller: HostController) -> str:
         )
     else:
         lines.append(f"GPU            : ERROR ({gpu_err})")
+
+    auto_sw_lbl = "ON" if cfg.profitability.auto_switch_enabled else "OFF"
+    lines.append(
+        f"Auto-Switch    : {auto_sw_lbl} "
+        f"(gain >= {cfg.profitability.min_gain_percent:.0f}%, "
+        f"elec ${cfg.profitability.electricity_cost_usd_per_kwh:.3f}/kWh)"
+    )
 
     if not cfg.thermal.nvme_monitoring:
         lines.append("NVMe Thermal   : Disabled (nvme_monitoring = false)")
@@ -718,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-config", help="Validate config, DNS, and read-only telemetry")
     sub.add_parser("earnings", help="Show live Kryptex Pool earnings & USD/VND/BTC estimate")
     sub.add_parser("top", help="Show live Top 5 most profitable coins for this GPU")
+    p_asw = sub.add_parser("auto-switch", help="Enable, disable, or inspect net-profit auto-switcher")
+    p_asw.add_argument("action", nargs="?", choices=("on", "off", "status"), default="status")
     sub.add_parser("test-alert", help="Send a test Telegram alert with live status")
     sub.add_parser("render-env", help="Regenerate miner.env from current config and secrets")
 
@@ -790,16 +839,53 @@ def main(argv: list[str] | None = None) -> int:
             if active
             else None
         )
-        rep = fetch_top_profitable_coins(cfg, hw=hw, live_hashrate_str=hr, limit=5)
-        print(f"=== minner Top 5 Most Profitable Coins ({rep.gpu_name}) ===")
+        live_power = None
+        if active:
+            try:
+                live_power = read_gpu_metrics().power_w
+            except TelemetryError:
+                live_power = None
+        bms = BenchmarkStore(cfg.state_file.parent / "benchmarks.json").load()
+        rep = fetch_top_profitable_coins(
+            cfg,
+            hw=hw,
+            live_hashrate_str=hr,
+            limit=5,
+            benchmarks=bms,
+            live_power_w=live_power,
+        )
+        elec_tag = (
+            f", elec ${rep.electricity_cost_usd_per_kwh:.3f}/kWh"
+            if rep.electricity_cost_usd_per_kwh > 0
+            else ""
+        )
+        print(f"=== minner Top 5 Most Profitable Coins ({rep.gpu_name}{elec_tag}) ===")
         for c in rep.coins:
             mark = "*" if c.is_active else " "
+            pwr_part = (
+                f" (gross ${c.est_daily_usd:.2f} - pwr ${c.est_daily_power_cost_usd:.2f})"
+                if rep.electricity_cost_usd_per_kwh > 0
+                else ""
+            )
             print(
-                f"{mark} #{c.rank} {c.coin_name:<15} | ${c.est_daily_usd:.2f}/day | "
-                f"${c.est_monthly_usd:.2f}/mo (~{format_vnd(c.est_monthly_usd, rep.usd_to_vnd)}) | "
+                f"{mark} #{c.rank} {c.coin_name:<15} | net ${c.net_daily_usd:.2f}/day{pwr_part} | "
+                f"${c.net_monthly_usd:.2f}/mo (~{format_vnd(c.net_monthly_usd, rep.usd_to_vnd)}) | "
                 f"{c.est_hashrate_str:<10} | minner switch {c.profile_name}"
             )
         return 0
+    if args.command == "auto-switch":
+        if args.action == "status":
+            pcfg = cfg.profitability
+            st = "ENABLED" if pcfg.auto_switch_enabled else "DISABLED"
+            print(
+                f"Auto-Profit-Switch: {st} | interval={pcfg.check_interval_seconds}s | "
+                f"min_gain={pcfg.min_gain_percent:.1f}% | confirm={pcfg.confirm_checks}x | "
+                f"dwell={pcfg.min_dwell_seconds}s | elec=${pcfg.electricity_cost_usd_per_kwh:.3f}/kWh"
+            )
+            return 0
+        rc, msg = cmd_set_auto_switch(args.config, args.secrets, enabled=(args.action == "on"))
+        print(msg, file=sys.stdout if rc == 0 else sys.stderr)
+        return rc
     if args.command == "test-alert":
         return cmd_test_alert(cfg, controller)
     if args.command == "render-env":

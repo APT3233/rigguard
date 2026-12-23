@@ -461,6 +461,80 @@ class TestTelegramBot(unittest.TestCase):
                 runner.step(now_ts=1000.0 + 21600.0)
                 self.assertIn("periodic_summary", sent)
 
+    def test_telegram_top_shows_net_profit_autoswitch_toggle_and_status_shows_step_down_mem_lock(self) -> None:
+        from minner.earnings import CoinProfitability, TopCoinsReport
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, secrets_path, miner_env_path, ctrl, _, handler = self._make_env(tmp, active=True)
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("electricity_cost_usd_per_kwh = 0.0", "electricity_cost_usd_per_kwh = 0.12"),
+                encoding="utf-8",
+            )
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING, thermal_step_offset=-1))
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            gpu = GpuMetrics(71.0, 105.0, 2550, 15000, 16311, 13500, 1500)
+            nvme = NvmeTemps(47.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            fake_top = TopCoinsReport(
+                gpu_name="RTX 5060 Ti",
+                usd_to_vnd=25500.0,
+                electricity_cost_usd_per_kwh=0.12,
+                coins=[
+                    CoinProfitability(
+                        rank=1,
+                        profile_name="kryptex_prl_sg",
+                        ticker="prl",
+                        coin_name="Pearl (PRL)",
+                        miner="krig",
+                        algorithm="pearl",
+                        price_usd=1.20,
+                        est_hashrate_str="94.0 TH/s",
+                        is_live_hashrate=True,
+                        est_daily_coins=1.0,
+                        est_daily_usd=1.20,
+                        est_monthly_usd=36.0,
+                        is_active=True,
+                        est_power_w=100.0,
+                        est_daily_power_cost_usd=0.288,
+                        est_daily_net_usd=0.912,
+                        est_monthly_net_usd=27.36,
+                    ),
+                ],
+            )
+            with (
+                patch("minner.telegram_bot.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.telegram_bot.read_gpu_metrics", return_value=gpu),
+                patch("minner.telegram_bot.read_nvme_temps", return_value=nvme),
+                patch("minner.telegram_bot.read_recent_hashrate", return_value="94.0 TH/s"),
+                patch("minner.telegram_bot.fetch_top_profitable_coins", return_value=fake_top),
+            ):
+                # 1. /status renders memory lock 810 MHz and stepped-down clock 2550 MHz
+                r_status = handler.handle_message(chat_id="777888", text="/status", now_ts=1000.0)
+                assert r_status is not None
+                self.assertIn("810 MHz", r_status.text)
+                self.assertIn("2550 MHz", r_status.text)
+
+                # 2. /top shows net profit + power cost and Auto-Switch inline toggle button
+                r_top = handler.handle_message(chat_id="777888", text="/top", now_ts=1001.0)
+                assert r_top is not None
+                self.assertIn("$0.91", r_top.text)
+                self.assertIn("$0.29", r_top.text)
+                cb_vals = {
+                    btn["callback_data"]
+                    for row in (r_top.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertIn("act:autosw_toggle", cb_vals)
+
+                # 3. Clicking act:autosw_toggle flips auto_switch_enabled to True in config.toml
+                r_tog = handler.handle_callback(chat_id="777888", data="act:autosw_toggle", now_ts=1002.0)
+                assert r_tog is not None
+                self.assertTrue(load_config(cfg_path, secrets_path).profitability.auto_switch_enabled)
+                self.assertIn("BẬT", r_tog.text)
+
 
 if __name__ == "__main__":
     unittest.main()

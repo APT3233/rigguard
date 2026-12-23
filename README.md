@@ -20,9 +20,11 @@
 - **Zero External Dependencies** — 100% Python 3.11+ standard library (`tomllib`, `urllib`, `subprocess`, `unittest`). No `pip install`, no virtualenv bloat.
 - **Defense-in-Depth Sandbox (Linux & Windows)** — Closed-source miner binaries (`krig-miner`, `rigel`) are pinned by strict **SHA-256 checksums**, launched without any API port, and blocked from touching localhost, LAN, Docker bridges, or Tailscale subnets.
 - **Auto-Yield for Gaming, Desktop & AI** — Detects external (non-miner) VRAM usage `> 3.5 GiB`, stops mining immediately, restores default GPU clocks & power limits, and only resumes after external VRAM stays `<= 2.5 GiB` for 60 consecutive seconds.
-- **Thermal Protection & Hardware Circuit Breaker** — Monitors both GPU and NVMe temperatures (`Composite` & `Sensor 1`), cools down for 5 minutes on breach, and engages a hard **`LOCKED_THERMAL`** circuit breaker after `>= 3` thermal trips within 1 hour (requiring explicit operator inspection and unlock).
+- **Core-Bound VRAM Locking & Multi-Region Pool Failover** — Automatically locks memory clocks to **`810 MHz`** (`nvidia-smi -lmc 810,810`) on core-bound algorithms (`Pearl`, `Quantus`) to cut 20–35W wasted VRAM power/heat, unlocks (`-rmc`) immediately on memory-bound algorithms or GPU yield, and passes multi-region failover pools (`SG → EU → US`) to KRig & Rigel.
+- **Dynamic Thermal Step-Down / Step-Up & Circuit Breaker** — Soft-throttles down one clock tier live (zero downtime) when approaching `gpu_stop_c - 2°C`, steps back up after 10 minutes of cool stability, monitors GPU + NVMe temperatures, auto-restarts stalled zero-hashrate miners (bounded to 3x/hour), and locks hard (`LOCKED_THERMAL`) after `>= 3` thermal trips/hour.
+- **Net-Profit Auto-Switcher & EMA Benchmarks** — Tracks real measured per-profile hashrate & wattage EMAs (`benchmarks.json`), ranks Top 5 coins by **net daily profit** (subtracting pool fees, miner dev fees, and configurable electricity cost), and supports optional hysteresis-guarded auto-profit-switching (`>= 12%` gain across 2 consecutive checks + 60m minimum dwell).
 - **Dynamic 5-Tier GPU Power Calibration** — Automatically detects your NVIDIA GPU via `nvidia-smi` with calibrated profiles for **RTX 5060 Ti 16GB**, **RTX 3060 12GB**, and auto-scaled tiers for other NVIDIA GPUs.
-- **100% Button-Driven Telegram Control** — Dedicated Bot Token + Chat ID per machine with persistent quick-reply keyboard, inline menus, live profitability Top 5 coin switcher, and real-time Kryptex earnings in USD / VND / BTC.
+- **100% Button-Driven Telegram Control** — Dedicated Bot Token + Chat ID per machine with persistent quick-reply keyboard, inline menus, live net-profit Top 5 coin switcher, one-tap Auto-Switch toggle, and real-time Kryptex earnings in USD / VND / BTC.
 
 > [!NOTE]
 > The repository is named **RigGuard**, while the installed Python package and CLI binary currently use the command name `minner` for backward compatibility with existing Linux/Windows deployments.
@@ -180,8 +182,9 @@ Identical commands across Linux (`sudo minner ...`) and Windows (Administrator P
 | :--- | :--- |
 | `minner status` | Display live watchdog mode, active profile, hashrate, GPU/NVMe temps, and VRAM breakdown |
 | `minner earnings` | Fetch live Kryptex Pool unpaid/paid balances and estimated USD / VND / BTC rates |
-| `minner top` | Show live Top 5 most profitable coins for your detected GPU with switch commands |
-| `minner switch <profile>` | Switch active coin/pool profile and regenerate `miner.env` |
+| `minner top` | Show live Top 5 coins ranked by **net profit** (after dev fee & power cost) using measured EMA benchmarks |
+| `minner auto-switch [on\|off\|status]` | Toggle or inspect hysteresis-guarded net-profit auto-coin-switching |
+| `minner switch <profile>` | Switch active coin/pool profile, adjust VRAM lock (`810 MHz` vs default), and regenerate `miner.env` |
 | `minner clock <MHz>` | Update `lock_core_clock_mhz`, matched power limit, and thermal thresholds live |
 | `minner pause [--duration 2h]` | Pause mining indefinitely or for a timed duration (`30m`, `2h`, `1d`) and restore default clocks |
 | `minner resume` | Clear manual pause (or bypass boot delay) and resume mining |
@@ -218,18 +221,20 @@ rigguard/
 │   ├── gpu-miner.service.tmpl              # Hardened unprivileged miner sandbox unit
 │   └── gpu-miner-watchdog.service.tmpl     # Watchdog + Telegram Bot daemon unit
 ├── src/minner/
+│   ├── benchmarks.py                       # Atomic EMA benchmark store (measured hashrate & power)
 │   ├── cli.py                              # Unified cross-platform CLI
-│   ├── config.py                           # TOML/env loader, argument sanitizer & validator
-│   ├── controller.py                       # Linux (systemd) & Windows host controllers
-│   ├── earnings.py                         # Kryptex API earnings & live Top 5 coin calculator
-│   ├── gpu_tiers.py                        # Dynamic 5-tier GPU clock/power/thermal calibration
+│   ├── config.py                           # TOML/env loader, failover args, sanitizer & validator
+│   ├── controller.py                       # Linux (systemd) & Windows host controllers (-lgc/-lmc/-rmc)
+│   ├── earnings.py                         # Kryptex API earnings, dev fees & net-profit Top 5 calculator
+│   ├── gpu_tiers.py                        # Dynamic 5-tier GPU clock/power/thermal & step-offset helpers
 │   ├── notifier.py                         # Rate-limited Telegram alert sender
 │   ├── platform_paths.py                   # OS paths & private atomic file writer
-│   ├── policy.py                           # Pure functional watchdog state machine
+│   ├── policy.py                           # Pure functional watchdog state machine & soft step-down/up
+│   ├── profit_switcher.py                  # Hysteresis-guarded net-profit auto-switcher evaluator
 │   ├── telegram_bot.py                     # Interactive Telegram bot (reply + inline menus)
 │   ├── telemetry.py                        # NVIDIA GPU, NVMe hwmon/SMART & hashrate readers
-│   └── watchdog.py                         # Main polling loop & daemon entrypoint
-└── tests/                                  # 69 standard-library unit tests
+│   └── watchdog.py                         # Main polling loop, zero-hashrate recovery & daemon entrypoint
+└── tests/                                  # Standard-library unit test suite
 ```
 
 ---

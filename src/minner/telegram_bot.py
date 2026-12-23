@@ -15,11 +15,13 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from minner.benchmarks import BenchmarkStore
 from minner.cli import (
     SAFE_CLOCK_MAX_MHZ,
     SAFE_CLOCK_MIN_MHZ,
     cmd_pause,
     cmd_resume,
+    cmd_set_auto_switch,
     cmd_set_clock,
     cmd_switch,
     cmd_unlock,
@@ -33,7 +35,13 @@ from minner.earnings import (
     fetch_top_profitable_coins,
     format_vnd,
 )
-from minner.gpu_tiers import get_tiers_for_gpu, resolve_tier_for_clock, short_gpu_name
+from minner.gpu_tiers import (
+    get_tiers_for_gpu,
+    resolve_effective_tuning,
+    resolve_target_mem_clock_mhz,
+    resolve_tier_for_clock,
+    short_gpu_name,
+)
 from minner.platform_paths import is_windows
 from minner.policy import AlertEvent, MinerMode
 from minner.telemetry import (
@@ -253,10 +261,19 @@ def format_telegram_status_html(
     vram_tag = f" {vram_gb}GB" if vram_gb > 0 else ""
     lines.append(f"⚡ <b>GPU ({_esc(gpu_name)}{vram_tag})</b>")
     tier = resolve_tier_for_clock(cfg.gpu.lock_core_clock_mhz, hw)
-    lines.append(
-        f"• Mức chạy: {tier.icon} <b>{_esc(tier.label)}</b> · "
-        f"<i>khóa {cfg.gpu.lock_core_clock_mhz} MHz / PL {cfg.gpu.power_limit_w}W</i>"
-    )
+    eff_clk, eff_pl, eff_tier = resolve_effective_tuning(cfg, state.thermal_step_offset, hw)
+    mem_lock = resolve_target_mem_clock_mhz(cfg, prof)
+    mem_tag = f" · VRAM <code>{mem_lock} MHz</code>" if mem_lock is not None else ""
+    if state.thermal_step_offset < 0:
+        lines.append(
+            f"• Mức chạy: {eff_tier.icon} <b>{_esc(eff_tier.label)}</b> "
+            f"<i>(hạ nhiệt bậc {state.thermal_step_offset}: {eff_clk} MHz / PL {eff_pl}W; gốc {cfg.gpu.lock_core_clock_mhz} MHz)</i>{mem_tag}"
+        )
+    else:
+        lines.append(
+            f"• Mức chạy: {tier.icon} <b>{_esc(tier.label)}</b> · "
+            f"<i>khóa {cfg.gpu.lock_core_clock_mhz} MHz / PL {cfg.gpu.power_limit_w}W</i>{mem_tag}"
+        )
     if gpu is not None:
         g_icon = _temp_badge(gpu.temp_c, cfg.thermal.gpu_stop_c, warn_margin_c=5.0)
         tot_gb = gpu.total_vram_mib / 1024.0
@@ -348,6 +365,10 @@ def _home_menu_reply(
         lines.append(banner)
         lines.append("")
     tier = resolve_tier_for_clock(cfg.gpu.lock_core_clock_mhz, hw)
+    eff_clk, _, _ = resolve_effective_tuning(cfg, state.thermal_step_offset, hw)
+    mem_lock = resolve_target_mem_clock_mhz(cfg, prof)
+    step_badge = f" → hạ bậc <code>{eff_clk} MHz</code>" if state.thermal_step_offset < 0 else ""
+    mem_badge = f" · VRAM <code>{mem_lock} MHz</code>" if mem_lock is not None else ""
     lines.append(f"🎛️ <b>BẢNG ĐIỀU KHIỂN — {_esc(machine_tag)}</b>")
     lines.append(f"• Trạng thái: {badge} <b>{mode_label}</b>")
     if state.mode == MinerMode.PAUSED_BOOT_DELAY and state.last_reason:
@@ -356,7 +377,8 @@ def _home_menu_reply(
         )
     lines.append(
         f"• Mức tải: {tier.icon} <b>{_esc(tier.label)}</b> · "
-        f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> <i>(ngắt GPU ≥ {cfg.thermal.gpu_stop_c:.0f}°C)</i>"
+        f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code>{step_badge}{mem_badge} "
+        f"<i>(ngắt GPU ≥ {cfg.thermal.gpu_stop_c:.0f}°C)</i>"
     )
     lines.append(f"• Coin: <b>{_esc(coin_lbl)}</b> · Hashrate: <b>{_esc(snap['hashrate'] or 'N/A')}</b>")
     if gpu is not None:
@@ -534,7 +556,12 @@ def format_top_coins_html(
         lines.append(notice)
         lines.append("")
     lines.append(f"🏆 <b>TOP 5 COIN ĐÀO LỜI NHẤT — {_esc(machine_tag)}</b>")
-    lines.append("<i>Xếp hạng trực tiếp theo giá &amp; độ khó Kryptex Pool (auto-BTC, điện 0đ):</i>")
+    elec = report.electricity_cost_usd_per_kwh
+    elec_desc = f"giá điện ${elec:.3f}/kWh" if elec > 0 else "điện 0đ, đã trừ phí miner"
+    asw_badge = "🟢 BẬT" if cfg.profitability.auto_switch_enabled else "⚪ TẮT"
+    lines.append(
+        f"<i>Xếp hạng trực tiếp theo lợi nhuận ròng Kryptex Pool ({elec_desc}) · Auto-Switch: <b>{asw_badge}</b></i>"
+    )
     lines.append("")
 
     if not report.coins:
@@ -543,13 +570,21 @@ def format_top_coins_html(
         for coin in report.coins:
             medal = RANK_MEDALS[coin.rank - 1] if 1 <= coin.rank <= len(RANK_MEDALS) else f"#{coin.rank}"
             active_tag = " ✅ <b>[ĐANG ĐÀO]</b>" if coin.is_active else ""
-            hr_tag = "đo thực" if coin.is_live_hashrate else "ước tính"
+            hr_tag = "đo thực" if coin.is_live_hashrate else ("benchmark" if coin.has_measured_benchmark else "ước tính")
             lines.append(f"{medal} <b>{_esc(coin.coin_name)}</b>{active_tag}")
-            lines.append(
-                f"   • <b>${coin.est_daily_usd:.2f}/ngày</b> · "
-                f"<b>${coin.est_monthly_usd:.2f}/tháng</b> "
-                f"<i>(~{format_vnd(coin.est_monthly_usd, report.usd_to_vnd)})</i>"
-            )
+            if elec > 0:
+                lines.append(
+                    f"   • Ròng: <b>${coin.net_daily_usd:.2f}/ngày</b> "
+                    f"<i>(gộp ${coin.est_daily_usd:.2f} − điện ${coin.est_daily_power_cost_usd:.2f})</i> · "
+                    f"<b>${coin.net_monthly_usd:.2f}/tháng</b> "
+                    f"<i>(~{format_vnd(coin.net_monthly_usd, report.usd_to_vnd)})</i>"
+                )
+            else:
+                lines.append(
+                    f"   • <b>${coin.net_daily_usd:.2f}/ngày</b> · "
+                    f"<b>${coin.net_monthly_usd:.2f}/tháng</b> "
+                    f"<i>(~{format_vnd(coin.net_monthly_usd, report.usd_to_vnd)})</i>"
+                )
             lines.append(
                 f"   • Tốc độ: <code>{_esc(coin.est_hashrate_str)}</code> ({hr_tag}) · "
                 f"<code>{_esc(coin.miner)}</code>"
@@ -577,18 +612,33 @@ def _top_coins_menu_reply(
         if miner_active
         else None
     )
+    live_power_w = None
+    if miner_active:
+        try:
+            live_power_w = read_gpu_metrics().power_w
+        except TelemetryError:
+            live_power_w = None
+    bms = BenchmarkStore(cfg.state_file.parent / "benchmarks.json").load()
     report = fetch_top_profitable_coins(
         cfg=cfg,
         hw=hw,
         live_hashrate_str=live_hr,
         limit=5,
+        benchmarks=bms,
+        live_power_w=live_power_w,
     )
     rows: list[list[dict[str, str]]] = []
     for coin in report.coins:
         medal = RANK_MEDALS[coin.rank - 1] if 1 <= coin.rank <= len(RANK_MEDALS) else f"#{coin.rank}"
         mark = "✅ " if coin.is_active else ""
-        btn_text = f"{mark}{medal} {coin.coin_name} · ${coin.est_daily_usd:.2f}/ngày"
+        btn_text = f"{mark}{medal} {coin.coin_name} · ${coin.net_daily_usd:.2f}/ngày"
         rows.append([{"text": btn_text, "callback_data": f"topsw:{coin.profile_name}"}])
+    asw_btn = (
+        "🤖 Auto-Switch: ĐANG BẬT (bấm để tắt)"
+        if cfg.profitability.auto_switch_enabled
+        else "🤖 Auto-Switch: ĐANG TẮT (bấm để bật)"
+    )
+    rows.append([{"text": asw_btn, "callback_data": "act:autosw_toggle"}])
     rows.append(
         [
             {"text": "🔄 Cập nhật Top 5", "callback_data": "menu:top"},
@@ -1061,6 +1111,25 @@ class TelegramBotHandler:
 
         if cb == "act:status":
             return _status_reply(cfg, self.controller, toast="Đã làm mới trạng thái")
+
+        if cb == "act:autosw_toggle":
+            new_enabled = not cfg.profitability.auto_switch_enabled
+            rc, msg = cmd_set_auto_switch(self.config_path, self.secrets_path, enabled=new_enabled)
+            new_cfg = load_config(self.config_path, self.secrets_path)
+            if rc != 0:
+                return _top_coins_menu_reply(
+                    new_cfg,
+                    self.controller,
+                    notice=f"❌ <b>Không thể đổi Auto-Switch:</b> <code>{_esc(msg)}</code>",
+                    toast="Lỗi cập nhật cấu hình",
+                )
+            state_txt = "BẬT" if new_cfg.profitability.auto_switch_enabled else "TẮT"
+            return _top_coins_menu_reply(
+                new_cfg,
+                self.controller,
+                notice=f"🤖 <b>Auto-Profit-Switch: ĐÃ {state_txt}</b>",
+                toast=f"Đã {state_txt.lower()} Auto-Profit-Switch",
+            )
 
         if cb == "act:resume":
             rc, out = self._run_to_result(
