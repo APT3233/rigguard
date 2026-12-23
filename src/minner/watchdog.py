@@ -74,7 +74,7 @@ class WatchdogRunner:
         self._missing_hashrate_since: float | None = None
         self._zero_hashrate_restart_timestamps: list[float] = []
         self._mining_started_at: float | None = None
-        self._mining_profile: str | None = None
+        self._mining_tuning_key: tuple[str, int, str] | None = None
         self._last_benchmark_at: float | None = None
         self._last_profit_check_at: float | None = None
         self._benchmarks = BenchmarkStore(controller.state_file.parent / "benchmarks.json")
@@ -138,13 +138,19 @@ class WatchdogRunner:
                 if errors:
                     reason = "Live config invalid: " + "; ".join(errors)
                     LOGGER.warning(reason)
-                    new_state = WatchdogState(
+                    new_state = replace(
+                        new_state,
                         mode=MinerMode.PAUSED_MANUAL,
-                        thermal_trip_timestamps=new_state.thermal_trip_timestamps,
+                        cooldown_since=None,
+                        vram_clear_since=None,
+                        soft_hot_since=None,
+                        soft_cool_since=None,
                         last_reason=reason,
                         updated_at=now,
                     )
                     self._missing_hashrate_since = None
+                    self._mining_started_at = None
+                    self._mining_tuning_key = None
                     self.controller.stop_miner()
                     self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
                 elif action == Action.START or not self.controller.is_miner_running():
@@ -153,11 +159,13 @@ class WatchdogRunner:
                     eff_clk, eff_pl, _ = resolve_effective_tuning(
                         self.cfg, new_state.thermal_step_offset, self._gpu_hw
                     )
+                    mem_lock = resolve_target_mem_clock_mhz(self.cfg)
+                    eff_mem_mode = "low" if mem_lock is not None else "default"
                     self.controller.apply_mining_tuning(
                         power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=eff_clk,
-                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                        lock_mem_clock_mhz=mem_lock,
                     )
                     binary_path, miner_args = build_miner_command(self.cfg)
                     started = self.controller.start_miner(
@@ -176,25 +184,37 @@ class WatchdogRunner:
                     if self._missing_hashrate_since is None:
                         self._missing_hashrate_since = now
                     self._mining_started_at = now
-                    self._mining_profile = self.cfg.active_profile
+                    self._mining_tuning_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
                 elif action == Action.RETUNE:
                     eff_clk, eff_pl, _ = resolve_effective_tuning(
                         self.cfg, new_state.thermal_step_offset, self._gpu_hw
                     )
+                    mem_lock = resolve_target_mem_clock_mhz(self.cfg)
+                    eff_mem_mode = "low" if mem_lock is not None else "default"
                     self.controller.apply_mining_tuning(
                         power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=eff_clk,
-                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                        lock_mem_clock_mhz=mem_lock,
                     )
+                    # Reset warmup so pre-retune metrics never poison the new clock's EMA benchmark
+                    self._mining_started_at = now
+                    self._mining_tuning_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
                 else:
-                    if self._mining_started_at is None or self._mining_profile != self.cfg.active_profile:
+                    eff_clk, _, _ = resolve_effective_tuning(
+                        self.cfg, new_state.thermal_step_offset, self._gpu_hw
+                    )
+                    eff_mem_mode = (
+                        "low" if resolve_target_mem_clock_mhz(self.cfg) is not None else "default"
+                    )
+                    cur_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
+                    if self._mining_started_at is None or self._mining_tuning_key != cur_key:
                         self._mining_started_at = now
-                        self._mining_profile = self.cfg.active_profile
+                        self._mining_tuning_key = cur_key
             else:
                 self._missing_hashrate_since = None
                 self._mining_started_at = None
-                self._mining_profile = None
+                self._mining_tuning_key = None
                 if action == Action.STOP or leaving_mining or self.controller.is_miner_running():
                     self.controller.stop_miner()
                     self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
@@ -212,7 +232,8 @@ class WatchdogRunner:
 
         if new_state.mode == MinerMode.MINING:
             live_hr = self._check_zero_hashrate(now)
-            self._maybe_record_benchmark(now, new_state, gpu, live_hr)
+            if action not in (Action.START, Action.RETUNE):
+                self._maybe_record_benchmark(now, new_state, gpu, live_hr)
             self._check_auto_profit_switch(now, new_state, gpu, live_hr)
 
         self._check_periodic_summary(now)
@@ -228,6 +249,8 @@ class WatchdogRunner:
         pcfg = self.cfg.profitability
         if not pcfg.auto_switch_enabled or state.mode != MinerMode.MINING:
             return
+        if state.thermal_step_offset < 0:
+            return
         if not (self._config_path and self._secrets_path and self._miner_env_path):
             return
         if (
@@ -237,6 +260,7 @@ class WatchdogRunner:
             return
         self._last_profit_check_at = now
 
+        evaluated_profile = self.cfg.active_profile
         live_power_w = float(getattr(gpu, "power_w", 0.0) or 0.0) if gpu is not None else None
         try:
             report = fetch_top_profitable_coins(
@@ -252,7 +276,7 @@ class WatchdogRunner:
             return
 
         decision = evaluate_profit_switch(
-            active_profile=self.cfg.active_profile,
+            active_profile=evaluated_profile,
             report=report,
             cfg=self.cfg,
             last_switch_at=state.last_profit_switch_at,
@@ -262,10 +286,6 @@ class WatchdogRunner:
         )
 
         if decision.should_switch and decision.target_profile:
-            with self.controller.state_lock():
-                cur = self.controller.load_state()
-                if cur.mode != MinerMode.MINING:
-                    return
             sink: list[str] = []
             rc = cmd_switch(
                 self._config_path,
@@ -275,27 +295,20 @@ class WatchdogRunner:
                 decision.target_profile,
                 now_ts=now,
                 sink=sink,
+                expected_mode=MinerMode.MINING,
+                expected_active_profile=evaluated_profile,
+                require_auto_switch_enabled=True,
+                reason_override=f"Auto-profit-switched: {decision.reason}",
             )
             if rc == 0:
                 self._reload_config_if_possible()
+                eff_clk, _, _ = resolve_effective_tuning(self.cfg, 0, self._gpu_hw)
+                eff_mem_mode = (
+                    "low" if resolve_target_mem_clock_mhz(self.cfg) is not None else "default"
+                )
                 self._mining_started_at = now
-                self._mining_profile = decision.target_profile
+                self._mining_tuning_key = (decision.target_profile, eff_clk, eff_mem_mode)
                 self._missing_hashrate_since = now
-                with self.controller.state_lock():
-                    cur = self.controller.load_state()
-                    self.controller.save_state(
-                        replace(
-                            cur,
-                            thermal_step_offset=0,
-                            soft_hot_since=None,
-                            soft_cool_since=None,
-                            last_profit_switch_at=now,
-                            pending_switch_profile=None,
-                            pending_switch_hits=0,
-                            last_reason=f"Auto-profit-switched: {decision.reason}",
-                            updated_at=now,
-                        )
-                    )
                 self.notifier.send(
                     "auto_profit_switch",
                     f"🤖 <b>minner — Tự động đổi Coin lời hơn</b>\n\n"
@@ -311,7 +324,12 @@ class WatchdogRunner:
         ):
             with self.controller.state_lock():
                 cur = self.controller.load_state()
-                if cur.mode == MinerMode.MINING:
+                fresh_cfg = load_config(self._config_path, self._secrets_path)
+                if (
+                    cur.mode == MinerMode.MINING
+                    and fresh_cfg.active_profile == evaluated_profile
+                    and fresh_cfg.profitability.auto_switch_enabled
+                ):
                     self.controller.save_state(
                         replace(
                             cur,
@@ -347,11 +365,12 @@ class WatchdogRunner:
             if ref_hr > 0 and not (0.1 <= (hr_hs / ref_hr) <= 10.0):
                 return
         eff_clk, _, _ = resolve_effective_tuning(self.cfg, state.thermal_step_offset, self._gpu_hw)
+        eff_mem_mode = "low" if resolve_target_mem_clock_mhz(self.cfg, prof) is not None else "default"
         try:
             self._benchmarks.record_sample(
                 profile_name=prof.name,
                 lock_clock_mhz=eff_clk,
-                mem_clock_mode=prof.memory_clock_mode,
+                mem_clock_mode=eff_mem_mode,
                 hashrate_hs=hr_hs,
                 power_w=power_w,
                 now_ts=now,
@@ -407,28 +426,31 @@ class WatchdogRunner:
                 restarted = False
                 with self.controller.state_lock():
                     cur_state = self.controller.load_state()
-                    if cur_state.mode == MinerMode.MINING:
-                        if self._miner_env_path is not None:
-                            write_miner_env(self.cfg, self._miner_env_path)
-                        self.controller.stop_miner()
-                        eff_clk, eff_pl, _ = resolve_effective_tuning(
-                            self.cfg, cur_state.thermal_step_offset, self._gpu_hw
-                        )
-                        self.controller.apply_mining_tuning(
-                            power_limit_w=eff_pl,
-                            min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
-                            lock_clock_mhz=eff_clk,
-                            lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
-                        )
-                        binary_path, miner_args = build_miner_command(self.cfg)
-                        restarted = self.controller.start_miner(
-                            binary_path=binary_path,
-                            args=miner_args,
-                        )
-                        if not restarted:
-                            self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
+                    if cur_state.mode != MinerMode.MINING:
+                        return hr
+                    if self._miner_env_path is not None:
+                        write_miner_env(self.cfg, self._miner_env_path)
+                    self.controller.stop_miner()
+                    eff_clk, eff_pl, _ = resolve_effective_tuning(
+                        self.cfg, cur_state.thermal_step_offset, self._gpu_hw
+                    )
+                    self.controller.apply_mining_tuning(
+                        power_limit_w=eff_pl,
+                        min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
+                        lock_clock_mhz=eff_clk,
+                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                    )
+                    binary_path, miner_args = build_miner_command(self.cfg)
+                    restarted = self.controller.start_miner(
+                        binary_path=binary_path,
+                        args=miner_args,
+                    )
+                    if not restarted:
+                        self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
                 self._zero_hashrate_restart_timestamps.append(now)
                 self._missing_hashrate_since = now
+                if restarted:
+                    self._mining_started_at = now
                 count = len(self._zero_hashrate_restart_timestamps)
                 status_line = (
                     f"• Hành động: Đã tự động khởi động lại miner (<code>{count}/{max_restarts}</code> lần/giờ)."
@@ -444,7 +466,7 @@ class WatchdogRunner:
                     f"• Gửi /status để kiểm tra chi tiết.",
                     now_ts=now,
                 )
-                return
+                return hr
 
             self.notifier.send(
                 "zero_hashrate",
@@ -455,7 +477,7 @@ class WatchdogRunner:
                 f"• Gửi /status hoặc kiểm tra kết nối mạng/pool.",
                 now_ts=now,
             )
-            return
+            return hr
 
         self.notifier.send(
             "zero_hashrate",
@@ -465,6 +487,7 @@ class WatchdogRunner:
             f"• Gửi /status để kiểm tra chi tiết.",
             now_ts=now,
         )
+        return hr
 
     def shutdown(self, reason: str = "shutdown") -> None:
         LOGGER.info("Watchdog shutting down (%s): stopping miner & resetting GPU clocks", reason)

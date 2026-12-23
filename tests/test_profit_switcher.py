@@ -225,6 +225,51 @@ class TestProfitSwitcher(unittest.TestCase):
         )
         self.assertFalse(d_2m.should_switch)
 
+    def test_refuses_switch_on_partial_api_errors_or_zeroed_active_coin(self) -> None:
+        cfg = _load_cfg({"auto_switch_enabled = false": "auto_switch_enabled = true"})
+
+        # 1. Partial API outage (report.errors non-empty) must NEVER advance streak or switch
+        rep_partial = TopCoinsReport(
+            gpu_name="RTX 5060 Ti",
+            usd_to_vnd=25500.0,
+            coins=[
+                _coin(1, "kryptex_qtc_sg", "qtc", 2.00),
+                _coin(2, "kryptex_prl_sg", "prl", 1.00, is_active=True),
+            ],
+            errors=["info:cfx: timed out"],
+        )
+        d_err = evaluate_profit_switch(
+            "kryptex_prl_sg",
+            rep_partial,
+            cfg,
+            last_switch_at=None,
+            pending_profile="kryptex_qtc_sg",
+            pending_hits=1,
+            now_ts=20000.0,
+        )
+        self.assertFalse(d_err.should_switch)
+        self.assertEqual(d_err.pending_hits, 1)
+
+        # 2. Zeroed active gross revenue ($0.00) must NOT synthesize a +100% gain switch
+        rep_zero = TopCoinsReport(
+            gpu_name="RTX 5060 Ti",
+            usd_to_vnd=25500.0,
+            coins=[
+                _coin(1, "kryptex_qtc_sg", "qtc", 1.00),
+                _coin(2, "kryptex_prl_sg", "prl", 0.00, is_active=True),
+            ],
+        )
+        d_zero = evaluate_profit_switch(
+            "kryptex_prl_sg",
+            rep_zero,
+            cfg,
+            last_switch_at=None,
+            pending_profile="kryptex_qtc_sg",
+            pending_hits=1,
+            now_ts=20000.0,
+        )
+        self.assertFalse(d_zero.should_switch)
+
 
 if __name__ == "__main__":
     unittest.main()

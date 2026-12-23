@@ -31,6 +31,7 @@ systemctl disable --now gpu-miner.service 2>/dev/null || true
 echo "[2/5] Resetting RTX 5060 Ti clocks and power limit to factory defaults (180W)..."
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -rgc || true
+  nvidia-smi -rmc || true
   nvidia-smi -pl 180 || true
 fi
 

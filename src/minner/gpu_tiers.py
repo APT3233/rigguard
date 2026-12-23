@@ -158,7 +158,11 @@ def resolve_effective_tuning(
     tier = tiers[eff_idx]
     if clamped_offset == 0:
         return cfg.gpu.lock_core_clock_mhz, cfg.gpu.power_limit_w, tier
-    eff_pl = _clamp(tier.power_limit_w, cfg.gpu.min_power_limit_w, cfg.gpu.max_power_limit_w)
+    eff_pl = _clamp(
+        min(tier.power_limit_w, cfg.gpu.power_limit_w),
+        cfg.gpu.min_power_limit_w,
+        cfg.gpu.max_power_limit_w,
+    )
     return tier.clock_mhz, eff_pl, tier
 
 

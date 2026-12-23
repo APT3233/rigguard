@@ -424,6 +424,20 @@ class TestCrossPlatform(unittest.TestCase):
             c1, p1, t_down = resolve_effective_tuning(cfg_custom, -1, hw_5060)
             self.assertEqual((c1, p1, t_down.key), (2200, 150, "mild"))
 
+            # Important #7: Step-down must NEVER increase power_limit_w above user's custom lower PL
+            hw_3060 = GpuHardwareInfo("NVIDIA GeForce RTX 3060", 100, 170, 185, 2100, 12288)
+            cfg_3060_path = Path(tmp) / "rtx3060_low_pl.toml"
+            cfg_3060_path.write_text(
+                WIN_RTX3060_CONFIG.read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 1400", "lock_core_clock_mhz = 1850")
+                .replace("power_limit_w = 125", "power_limit_w = 120"),
+                encoding="utf-8",
+            )
+            cfg_3060 = load_config(cfg_3060_path, secrets)
+            clk_d, pl_d, _ = resolve_effective_tuning(cfg_3060, -1, hw_3060)
+            self.assertEqual(clk_d, 1700)
+            self.assertLessEqual(pl_d, 120)
+
 
 if __name__ == "__main__":
     unittest.main()

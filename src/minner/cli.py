@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -61,7 +62,7 @@ GPU_RESUME_LINE_RE = re.compile(r"^(\s*gpu_resume_c\s*=\s*)[0-9]+(?:\.[0-9]+)?",
 NVME_S1_STOP_LINE_RE = re.compile(r"^(\s*nvme_sensor1_stop_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
 NVME_S1_RESUME_LINE_RE = re.compile(r"^(\s*nvme_sensor1_resume_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
 AUTO_SWITCH_LINE_RE = re.compile(r"^(\s*auto_switch_enabled\s*=\s*)(?:true|false)", re.MULTILINE | re.IGNORECASE)
-PROFITABILITY_SECTION_RE = re.compile(r"^(\s*\[profitability\]\s*\n)", re.MULTILINE)
+PROFITABILITY_SECTION_RE = re.compile(r"^(\s*\[profitability\][^\n]*)(?:\r?\n|$)", re.MULTILINE)
 SAFE_CLOCK_MIN_MHZ = 900
 SAFE_CLOCK_MAX_MHZ = 3000
 
@@ -187,11 +188,15 @@ def cmd_pause(
             if duration
             else "Manually paused indefinitely by operator"
         )
-        new_state = WatchdogState(
+        new_state = replace(
+            cur,
             mode=MinerMode.PAUSED_MANUAL,
-            thermal_trip_timestamps=cur.thermal_trip_timestamps,
+            cooldown_since=None,
+            vram_clear_since=None,
             manual_pause_until=until,
-            boot_delay_bypassed_at=cur.boot_delay_bypassed_at,
+            consecutive_telemetry_errors=0,
+            soft_hot_since=None,
+            soft_cool_since=None,
             last_reason=reason,
             updated_at=now,
         )
@@ -230,11 +235,16 @@ def cmd_resume(
             return 2
 
         write_miner_env(cfg, miner_env_path)
-        new_state = WatchdogState(
+        new_state = replace(
+            cur,
             mode=MinerMode.STOPPED,
-            thermal_trip_timestamps=cur.thermal_trip_timestamps,
+            cooldown_since=None,
+            vram_clear_since=None,
             manual_pause_until=None,
+            consecutive_telemetry_errors=0,
             boot_delay_bypassed_at=now,
+            soft_hot_since=None,
+            soft_cool_since=None,
             last_reason="Resumed by operator; watchdog will start mining if telemetry is safe",
             updated_at=now,
         )
@@ -264,13 +274,20 @@ def cmd_unlock(
         return 1
 
     with controller.state_lock():
+        cur = controller.load_state()
         write_miner_env(cfg, miner_env_path)
-        new_state = WatchdogState(
+        new_state = replace(
+            cur,
             mode=MinerMode.STOPPED,
             thermal_trip_timestamps=[],
+            cooldown_since=None,
+            vram_clear_since=None,
             manual_pause_until=None,
+            consecutive_telemetry_errors=0,
             boot_delay_bypassed_at=now,
             thermal_step_offset=0,
+            soft_hot_since=None,
+            soft_cool_since=None,
             last_reason="Thermal circuit breaker manually unlocked by operator",
             updated_at=now,
         )
@@ -287,10 +304,23 @@ def cmd_switch(
     profile_name: str,
     now_ts: float | None = None,
     sink: list[str] | None = None,
+    *,
+    expected_mode: MinerMode | None = None,
+    expected_active_profile: str | None = None,
+    require_auto_switch_enabled: bool = False,
+    reason_override: str | None = None,
 ) -> int:
     now = time.time() if now_ts is None else now_ts
     with controller.state_lock():
         cfg = load_config(config_path, secrets_path)
+        state = controller.load_state()
+        if expected_mode is not None and state.mode != expected_mode:
+            return 2
+        if expected_active_profile is not None and cfg.active_profile != expected_active_profile:
+            return 2
+        if require_auto_switch_enabled and not cfg.profitability.auto_switch_enabled:
+            return 2
+
         if profile_name not in cfg.profiles:
             available = ", ".join(sorted(cfg.profiles.keys()))
             _emit(
@@ -310,7 +340,6 @@ def cmd_switch(
             )
             return 1
 
-        state = controller.load_state()
         _atomic_write_0600(config_path, updated)
         new_cfg = load_config(config_path, secrets_path)
         live_errors = validate_live_config(new_cfg)
@@ -323,9 +352,15 @@ def cmd_switch(
             if live_errors:
                 controller.stop_miner()
                 controller.reset_gpu_clocks(new_cfg.gpu.default_power_limit_w)
-                state = WatchdogState(
+                state = replace(
+                    state,
                     mode=MinerMode.PAUSED_MANUAL,
-                    thermal_trip_timestamps=state.thermal_trip_timestamps,
+                    cooldown_since=None,
+                    vram_clear_since=None,
+                    soft_hot_since=None,
+                    soft_cool_since=None,
+                    pending_switch_profile=None,
+                    pending_switch_hits=0,
                     last_reason=f"Switched to '{prof.name}' but config invalid: {'; '.join(live_errors)}",
                     updated_at=now,
                 )
@@ -358,16 +393,19 @@ def cmd_switch(
                 )
                 return 1
 
-        new_state = WatchdogState(
-            mode=state.mode,
-            thermal_trip_timestamps=state.thermal_trip_timestamps,
-            cooldown_since=state.cooldown_since,
-            vram_clear_since=state.vram_clear_since,
-            manual_pause_until=state.manual_pause_until,
-            consecutive_telemetry_errors=state.consecutive_telemetry_errors,
-            boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+        new_state = replace(
+            state,
             thermal_step_offset=0,
-            last_reason=f"Switched active profile to '{prof.name}' (mode preserved: {state.mode.value})",
+            soft_hot_since=None,
+            soft_cool_since=None,
+            last_profit_switch_at=now,
+            pending_switch_profile=None,
+            pending_switch_hits=0,
+            last_reason=(
+                reason_override
+                if reason_override is not None
+                else f"Switched active profile to '{prof.name}' (mode preserved: {state.mode.value})"
+            ),
             updated_at=now,
         )
         controller.save_state(new_state)
@@ -434,15 +472,11 @@ def cmd_set_clock(
             )
             applied_live = True
             controller.save_state(
-                WatchdogState(
-                    mode=state.mode,
-                    thermal_trip_timestamps=state.thermal_trip_timestamps,
-                    cooldown_since=state.cooldown_since,
-                    vram_clear_since=state.vram_clear_since,
-                    manual_pause_until=state.manual_pause_until,
-                    consecutive_telemetry_errors=state.consecutive_telemetry_errors,
-                    boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+                replace(
+                    state,
                     thermal_step_offset=0,
+                    soft_hot_since=None,
+                    soft_cool_since=None,
                     last_reason=(
                         f"Set tier {tier.label} ({clock_mhz} MHz, PL {target_pl}W, "
                         f"GPU stop {tier.gpu_stop_c:.0f}C, SSD stop {tier.nvme_sensor1_stop_c:.0f}C)"
@@ -452,16 +486,11 @@ def cmd_set_clock(
             )
         elif state.thermal_step_offset != 0:
             controller.save_state(
-                WatchdogState(
-                    mode=state.mode,
-                    thermal_trip_timestamps=state.thermal_trip_timestamps,
-                    cooldown_since=state.cooldown_since,
-                    vram_clear_since=state.vram_clear_since,
-                    manual_pause_until=state.manual_pause_until,
-                    consecutive_telemetry_errors=state.consecutive_telemetry_errors,
-                    boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+                replace(
+                    state,
                     thermal_step_offset=0,
-                    last_reason=state.last_reason,
+                    soft_hot_since=None,
+                    soft_cool_since=None,
                     updated_at=now,
                 )
             )
@@ -479,20 +508,32 @@ def cmd_set_auto_switch(
     config_path: Path,
     secrets_path: Path,
     enabled: bool,
+    controller: HostController | None = None,
 ) -> tuple[int, str]:
-    """Toggle profitability.auto_switch_enabled atomically in config.toml."""
+    """Toggle profitability.auto_switch_enabled atomically under state_lock with pre-write TOML validation."""
     val_str = "true" if enabled else "false"
-    raw = config_path.read_text(encoding="utf-8-sig")
-    updated, count = AUTO_SWITCH_LINE_RE.subn(rf"\g<1>{val_str}", raw, count=1)
-    if count == 0:
-        updated, sec_count = PROFITABILITY_SECTION_RE.subn(
-            rf"\g<1>auto_switch_enabled = {val_str}\n", raw, count=1
-        )
-        if sec_count == 0:
-            sep = "\n\n" if raw.endswith("\n") else "\n\n"
-            updated = raw.rstrip() + sep + f"[profitability]\nauto_switch_enabled = {val_str}\n"
-    _atomic_write_0600(config_path, updated)
-    cfg = load_config(config_path, secrets_path)
+    lock_ctx = controller.state_lock() if controller is not None else nullcontext()
+    with lock_ctx:
+        raw = config_path.read_text(encoding="utf-8-sig")
+        updated, count = AUTO_SWITCH_LINE_RE.subn(rf"\g<1>{val_str}", raw, count=1)
+        if count == 0:
+            updated, sec_count = PROFITABILITY_SECTION_RE.subn(
+                rf"\g<1>\nauto_switch_enabled = {val_str}\n", raw, count=1
+            )
+            if sec_count == 0:
+                updated = raw.rstrip() + f"\n\n[profitability]\nauto_switch_enabled = {val_str}\n"
+        try:
+            tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as exc:
+            return 1, f"ERROR: Refusing to write invalid TOML to {config_path}: {exc}"
+        _atomic_write_0600(config_path, updated)
+        cfg = load_config(config_path, secrets_path)
+        if not enabled and controller is not None:
+            cur = controller.load_state()
+            if cur.pending_switch_profile is not None or cur.pending_switch_hits != 0:
+                controller.save_state(
+                    replace(cur, pending_switch_profile=None, pending_switch_hits=0)
+                )
     state_lbl = "ENABLED" if cfg.profitability.auto_switch_enabled else "DISABLED"
     return (
         0,
@@ -883,7 +924,9 @@ def main(argv: list[str] | None = None) -> int:
                 f"dwell={pcfg.min_dwell_seconds}s | elec=${pcfg.electricity_cost_usd_per_kwh:.3f}/kWh"
             )
             return 0
-        rc, msg = cmd_set_auto_switch(args.config, args.secrets, enabled=(args.action == "on"))
+        rc, msg = cmd_set_auto_switch(
+            args.config, args.secrets, enabled=(args.action == "on"), controller=controller
+        )
         print(msg, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
     if args.command == "test-alert":

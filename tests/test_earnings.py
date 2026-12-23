@@ -262,6 +262,56 @@ class TestEarnings(unittest.TestCase):
             self.assertAlmostEqual(cfx.est_daily_power_cost_usd, 0.4320, places=3)
             self.assertAlmostEqual(cfx.net_daily_usd, 0.5480, places=3)
 
+    def test_skips_zeroed_pool_info_and_uses_default_mem_key_when_low_mem_clock_disabled(self) -> None:
+        from minner.benchmarks import ProfileBenchmark
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    "low_mem_clock_mhz = 810", "low_mem_clock_mhz = 0"
+                ),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            cfg = load_config(cfg_path, secrets_path)
+
+            def fake_get_json(url: str):
+                if url.endswith("/api/v1/coin/prl/price/chart"):
+                    return [{"timestamp": 1, "price": 1.0}]
+                if url.endswith("/prl/api/v1/pool/info"):
+                    return {"net_hashrate": 0, "block_reward": 2000.0, "block_time": 194.0, "fee": 0.03}
+                if url.endswith("/api/v1/coin/qtc/price/chart"):
+                    return [{"timestamp": 1, "price": 1.0}]
+                if url.endswith("/qtc/api/v1/pool/info"):
+                    return {"net_hashrate": 86400.0 * 300.0e6, "block_reward": 1.0, "block_time": 1.0, "fee": 0.0}
+                raise RuntimeError("unused")
+
+            benchmarks = {
+                "kryptex_qtc_sg@2000:low": ProfileBenchmark(
+                    "kryptex_qtc_sg", 2000, "low", 500.0e6, 90.0, 5, 1000.0
+                ),
+                "kryptex_qtc_sg@2000:default": ProfileBenchmark(
+                    "kryptex_qtc_sg", 2000, "default", 300.0e6, 120.0, 5, 1000.0
+                ),
+            }
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            report = fetch_top_profitable_coins(
+                cfg=cfg,
+                hw=hw_5060,
+                live_hashrate_str=None,
+                limit=5,
+                http_get_json=fake_get_json,
+                benchmarks=benchmarks,
+            )
+            # PRL had net_hashrate=0 -> must be skipped and recorded in report.errors
+            self.assertNotIn("prl", [c.ticker for c in report.coins])
+            self.assertTrue(any("prl" in e for e in report.errors))
+            # QTC with low_mem_clock_mhz=0 must match @2000:default (300 MH/s, $1.00/day), NOT @2000:low (500 MH/s)
+            qtc = next(c for c in report.coins if c.ticker == "qtc")
+            self.assertAlmostEqual(qtc.est_daily_usd, 1.00, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

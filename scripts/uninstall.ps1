@@ -57,6 +57,7 @@ if ($NvidiaSmi) {
         } catch {}
     }
     & $NvidiaSmi -rgc | Out-Null
+    & $NvidiaSmi -rmc | Out-Null
     & $NvidiaSmi -pl $DefaultPl | Out-Null
     Write-Host "  -> GPU clocks unlocked and power limit reset to ${DefaultPl}W."
 }

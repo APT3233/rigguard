@@ -342,6 +342,86 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertIn("2550 MHz", txt)
             self.assertIn("step -1", txt)
 
+    def test_cmd_set_auto_switch_handles_commented_header_eof_and_clears_pending_hits(self) -> None:
+        from minner.cli import cmd_set_auto_switch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            ctrl.save_state(
+                WatchdogState(
+                    mode=MinerMode.MINING,
+                    pending_switch_profile="kryptex_qtc_sg",
+                    pending_switch_hits=1,
+                    last_profit_switch_at=5000.0,
+                )
+            )
+            # Commented [profitability] header without auto_switch_enabled at EOF
+            base = EXAMPLE_CONFIG.read_text(encoding="utf-8").split("[profitability]")[0]
+            profs = "[profiles.kryptex_prl_sg]\n" + EXAMPLE_CONFIG.read_text(encoding="utf-8").split(
+                "[profiles.kryptex_prl_sg]\n"
+            )[1]
+            cfg_path = Path(tmp) / "commented.toml"
+            cfg_path.write_text(base + profs + "\n[profitability] # custom comment", encoding="utf-8")
+
+            rc_on, _ = cmd_set_auto_switch(cfg_path, secrets_path, enabled=True, controller=ctrl)
+            self.assertEqual(rc_on, 0)
+            self.assertTrue(load_config(cfg_path, secrets_path).profitability.auto_switch_enabled)
+
+            rc_off, _ = cmd_set_auto_switch(cfg_path, secrets_path, enabled=False, controller=ctrl)
+            self.assertEqual(rc_off, 0)
+            self.assertFalse(load_config(cfg_path, secrets_path).profitability.auto_switch_enabled)
+            st = ctrl.load_state()
+            self.assertIsNone(st.pending_switch_profile)
+            self.assertEqual(st.pending_switch_hits, 0)
+            self.assertEqual(st.last_profit_switch_at, 5000.0)
+
+    def test_cli_state_mutations_preserve_last_profit_switch_at_and_switch_updates_dwell(self) -> None:
+        from unittest.mock import patch
+        from minner.cli import cmd_set_clock
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            ctrl.save_state(
+                WatchdogState(mode=MinerMode.MINING, last_profit_switch_at=9000.0)
+            )
+            cfg = load_config(cfg_path, secrets_path)
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+
+            # cmd_set_clock, cmd_pause, cmd_resume, cmd_unlock must preserve last_profit_switch_at
+            rc, _ = cmd_set_clock(cfg_path, secrets_path, ctrl, 2400, now_ts=9100.0, hw=hw_5060)
+            self.assertEqual(rc, 0)
+            self.assertEqual(ctrl.load_state().last_profit_switch_at, 9000.0)
+
+            self.assertEqual(cmd_pause(cfg, ctrl, now_ts=9200.0), 0)
+            self.assertEqual(ctrl.load_state().last_profit_switch_at, 9000.0)
+
+            self.assertEqual(cmd_resume(cfg, ctrl, miner_env_path=miner_env_path, now_ts=9300.0), 0)
+            self.assertEqual(ctrl.load_state().last_profit_switch_at, 9000.0)
+
+            self.assertEqual(cmd_unlock(cfg, ctrl, miner_env_path=miner_env_path, now_ts=9400.0), 0)
+            self.assertEqual(ctrl.load_state().last_profit_switch_at, 9000.0)
+
+            # Manual cmd_switch updates last_profit_switch_at so auto-switcher honors dwell time
+            self.assertEqual(
+                cmd_switch(cfg_path, secrets_path, miner_env_path, ctrl, "kryptex_qtc_sg", now_ts=9500.0),
+                0,
+            )
+            self.assertEqual(ctrl.load_state().last_profit_switch_at, 9500.0)
+
+    def test_uninstall_scripts_reset_memory_clocks(self) -> None:
+        sh_text = (REPO_ROOT / "scripts" / "uninstall.sh").read_text(encoding="utf-8")
+        ps_text = (REPO_ROOT / "scripts" / "uninstall.ps1").read_text(encoding="utf-8")
+        self.assertIn("nvidia-smi -rmc", sh_text)
+        self.assertIn("-rmc", ps_text)
+
 
 if __name__ == "__main__":
     unittest.main()

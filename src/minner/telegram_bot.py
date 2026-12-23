@@ -1114,7 +1114,9 @@ class TelegramBotHandler:
 
         if cb == "act:autosw_toggle":
             new_enabled = not cfg.profitability.auto_switch_enabled
-            rc, msg = cmd_set_auto_switch(self.config_path, self.secrets_path, enabled=new_enabled)
+            rc, msg = cmd_set_auto_switch(
+                self.config_path, self.secrets_path, enabled=new_enabled, controller=self.controller
+            )
             new_cfg = load_config(self.config_path, self.secrets_path)
             if rc != 0:
                 return _top_coins_menu_reply(

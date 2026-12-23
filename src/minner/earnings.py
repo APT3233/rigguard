@@ -14,7 +14,7 @@ import urllib.request
 
 from minner.benchmarks import ProfileBenchmark, lookup_benchmark
 from minner.config import AppConfig, PoolProfile
-from minner.gpu_tiers import resolve_tier_for_clock, short_gpu_name
+from minner.gpu_tiers import resolve_target_mem_clock_mhz, resolve_tier_for_clock, short_gpu_name
 from minner.telemetry import GpuHardwareInfo
 
 
@@ -487,16 +487,19 @@ def fetch_top_profitable_coins(
     for t, prof in ticker_profiles.items():
         price = _latest_price_from_chart(results.get(f"price:{t}"))
         pool_info = results.get(f"info:{t}")
-        if price is None or not isinstance(pool_info, dict):
+        if price is None or price <= 0.0 or not isinstance(pool_info, dict):
+            if price is not None and price <= 0.0:
+                errors.append(f"price:{t}: non-positive price {price}")
             continue
 
         is_active = prof.name == cfg.active_profile
         ref_hr = ref_hashrates.get(t, 0.0)
+        eff_mem_mode = "low" if resolve_target_mem_clock_mhz(cfg, prof) is not None else "default"
         bm = lookup_benchmark(
             benchmarks,
             profile_name=prof.name,
             lock_clock_mhz=cfg.gpu.lock_core_clock_mhz,
-            mem_clock_mode=prof.memory_clock_mode,
+            mem_clock_mode=eff_mem_mode,
         )
         is_live = False
         has_bm = bm is not None
@@ -532,12 +535,16 @@ def fetch_top_profitable_coins(
             raw_fee = pool_info.get("fee")
             fee = 0.03 if raw_fee is None else float(raw_fee)
         except (TypeError, ValueError):
+            errors.append(f"info:{t}: invalid numeric pool_info")
             continue
 
         dev_fee = miner_dev_fee(prof.miner, prof.algorithm, prof.pool_type)
         daily_coins = estimate_daily_coin_reward(
             hr_hs, net_hr, blk_reward, blk_time, fee, dev_fee=dev_fee
         )
+        if daily_coins <= 0.0:
+            errors.append(f"info:{t}: zero/invalid emission fields")
+            continue
         daily_usd = daily_coins * price
         monthly_usd = daily_usd * 30.0
         daily_power_cost = (est_power_w / 1000.0) * 24.0 * elec_rate

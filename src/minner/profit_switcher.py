@@ -49,6 +49,15 @@ def evaluate_profit_switch(
     if not report.coins:
         return ProfitSwitchDecision(False, None, pending_profile, pending_hits, "No profitability data")
 
+    if report.errors:
+        return ProfitSwitchDecision(
+            False,
+            None,
+            pending_profile,
+            pending_hits,
+            f"Incomplete API data ({len(report.errors)} error(s)); skipping switch evaluation",
+        )
+
     if last_switch_at is not None and (now_ts - last_switch_at) < pcfg.min_dwell_seconds:
         remaining = int(pcfg.min_dwell_seconds - (now_ts - last_switch_at))
         return ProfitSwitchDecision(
@@ -67,6 +76,14 @@ def evaluate_profit_switch(
             pending_profile,
             pending_hits,
             f"Active profile '{active_profile}' missing from live profitability report",
+        )
+    if active_coin.est_daily_usd <= 0.0 or active_coin.est_daily_coins <= 0.0:
+        return ProfitSwitchDecision(
+            False,
+            None,
+            pending_profile,
+            pending_hits,
+            f"Active profile '{active_profile}' has zero/invalid gross revenue; refusing switch",
         )
 
     eligible = [c for c in report.coins if _is_eligible_candidate(c, cfg)]
