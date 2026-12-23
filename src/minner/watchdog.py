@@ -11,9 +11,11 @@ import signal
 import sys
 import time
 
+from minner.benchmarks import BenchmarkStore
 from minner.cli import write_miner_env
 from minner.config import AppConfig, build_miner_command, load_config, validate_live_config
 from minner.controller import HostController, create_controller
+from minner.earnings import parse_hashrate_to_hs, profile_to_kryptex_ticker, reference_hashrates_for_gpu
 from minner.gpu_tiers import resolve_effective_tuning, resolve_target_mem_clock_mhz
 from minner.notifier import TelegramNotifier
 from minner.platform_paths import default_paths_for_platform
@@ -64,6 +66,10 @@ class WatchdogRunner:
         self._gpu_hw: GpuHardwareInfo | None = None
         self._missing_hashrate_since: float | None = None
         self._zero_hashrate_restart_timestamps: list[float] = []
+        self._mining_started_at: float | None = None
+        self._mining_profile: str | None = None
+        self._last_benchmark_at: float | None = None
+        self._benchmarks = BenchmarkStore(controller.state_file.parent / "benchmarks.json")
         self._last_summary_at: float | None = None
         self._bot_poller: TelegramCommandPoller | None = None
 
@@ -161,6 +167,8 @@ class WatchdogRunner:
                         )
                     if self._missing_hashrate_since is None:
                         self._missing_hashrate_since = now
+                    self._mining_started_at = now
+                    self._mining_profile = self.cfg.active_profile
                 elif action == Action.RETUNE:
                     eff_clk, eff_pl, _ = resolve_effective_tuning(
                         self.cfg, new_state.thermal_step_offset, self._gpu_hw
@@ -171,8 +179,14 @@ class WatchdogRunner:
                         lock_clock_mhz=eff_clk,
                         lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
                     )
+                else:
+                    if self._mining_started_at is None or self._mining_profile != self.cfg.active_profile:
+                        self._mining_started_at = now
+                        self._mining_profile = self.cfg.active_profile
             else:
                 self._missing_hashrate_since = None
+                self._mining_started_at = None
+                self._mining_profile = None
                 if action == Action.STOP or leaving_mining or self.controller.is_miner_running():
                     self.controller.stop_miner()
                     self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
@@ -189,10 +203,50 @@ class WatchdogRunner:
             )
 
         if new_state.mode == MinerMode.MINING:
-            self._check_zero_hashrate(now)
+            live_hr = self._check_zero_hashrate(now)
+            self._maybe_record_benchmark(now, new_state, gpu, live_hr)
 
         self._check_periodic_summary(now)
         return new_state
+
+    def _maybe_record_benchmark(
+        self,
+        now: float,
+        state: WatchdogState,
+        gpu: object,
+        live_hr: str | None,
+    ) -> None:
+        if gpu is None or self._mining_started_at is None:
+            return
+        if (now - self._mining_started_at) < 120.0:
+            return
+        if self._last_benchmark_at is not None and (now - self._last_benchmark_at) < 60.0:
+            return
+        power_w = float(getattr(gpu, "power_w", 0.0) or 0.0)
+        hr_hs = parse_hashrate_to_hs(live_hr)
+        if hr_hs is None or hr_hs <= 0.0 or power_w <= 15.0:
+            return
+        prof = self.cfg.profiles.get(self.cfg.active_profile)
+        if prof is None:
+            return
+        ticker = profile_to_kryptex_ticker(prof)
+        if ticker is not None:
+            ref_hr = reference_hashrates_for_gpu(self._gpu_hw).get(ticker, 0.0)
+            if ref_hr > 0 and not (0.1 <= (hr_hs / ref_hr) <= 10.0):
+                return
+        eff_clk, _, _ = resolve_effective_tuning(self.cfg, state.thermal_step_offset, self._gpu_hw)
+        try:
+            self._benchmarks.record_sample(
+                profile_name=prof.name,
+                lock_clock_mhz=eff_clk,
+                mem_clock_mode=prof.memory_clock_mode,
+                hashrate_hs=hr_hs,
+                power_w=power_w,
+                now_ts=now,
+            )
+            self._last_benchmark_at = now
+        except OSError as exc:
+            LOGGER.debug("Failed saving EMA benchmark: %s", exc)
 
     def _check_periodic_summary(self, now: float) -> None:
         interval = self.cfg.alerts.summary_interval_seconds
@@ -215,7 +269,7 @@ class WatchdogRunner:
             ):
                 self._last_summary_at = now
 
-    def _check_zero_hashrate(self, now: float) -> None:
+    def _check_zero_hashrate(self, now: float) -> str | None:
         invocation_id = self.controller.get_miner_invocation_id()
         hr = read_recent_hashrate(
             self.cfg.miner_service,
@@ -224,12 +278,12 @@ class WatchdogRunner:
         )
         if is_nonzero_hashrate(hr):
             self._missing_hashrate_since = None
-            return
+            return hr
         if self._missing_hashrate_since is None:
             self._missing_hashrate_since = now
-            return
+            return hr
         if (now - self._missing_hashrate_since) < self.cfg.alerts.zero_hashrate_alert_seconds:
-            return
+            return hr
 
         # Prune restarts older than 1 hour
         self._zero_hashrate_restart_timestamps = [

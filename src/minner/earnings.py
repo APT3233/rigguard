@@ -12,14 +12,38 @@ from typing import Any
 from urllib.parse import quote
 import urllib.request
 
+from minner.benchmarks import ProfileBenchmark, lookup_benchmark
 from minner.config import AppConfig, PoolProfile
-from minner.gpu_tiers import short_gpu_name
+from minner.gpu_tiers import resolve_tier_for_clock, short_gpu_name
 from minner.telemetry import GpuHardwareInfo
 
 
 LOGGER = logging.getLogger("minner.earnings")
 KRYPTEX_API_BASE = "https://pool.kryptex.com"
 DEFAULT_USD_TO_VND = 25500.0
+
+RIGEL_DEV_FEES: dict[str, float] = {
+    "octopus": 0.02,
+    "autolykos2": 0.01,
+    "kawpow": 0.01,
+    "xelishashv3": 0.01,
+    "ethash": 0.007,
+    "etchash": 0.007,
+}
+MINER_DEV_FEES: dict[str, dict[str, float]] = {
+    "krig": {"kryptex": 0.0, "default": 0.03},
+    "rigel": RIGEL_DEV_FEES,
+}
+
+
+def miner_dev_fee(miner: str, algorithm: str, pool_type: str = "kryptex") -> float:
+    """Return effective miner developer fee fraction (e.g. 0.0 for KRig on Kryptex, 0.02 for Rigel Octopus)."""
+    m = miner.strip().lower()
+    if m == "krig":
+        return 0.0 if pool_type.strip().lower() == "kryptex" else 0.03
+    if m == "rigel":
+        return RIGEL_DEV_FEES.get(algorithm.strip().lower(), 0.01)
+    return 0.0
 
 COIN_TO_KRYPTEX_TICKER: dict[str, str] = {
     "pearl": "prl",
@@ -147,6 +171,20 @@ class CoinProfitability:
     est_daily_usd: float
     est_monthly_usd: float
     is_active: bool
+    dev_fee: float = 0.0
+    est_power_w: float = 0.0
+    est_daily_power_cost_usd: float = 0.0
+    est_daily_net_usd: float | None = None
+    est_monthly_net_usd: float | None = None
+    has_measured_benchmark: bool = False
+
+    @property
+    def net_daily_usd(self) -> float:
+        return self.est_daily_usd if self.est_daily_net_usd is None else self.est_daily_net_usd
+
+    @property
+    def net_monthly_usd(self) -> float:
+        return self.est_monthly_usd if self.est_monthly_net_usd is None else self.est_monthly_net_usd
 
 
 @dataclass(frozen=True)
@@ -155,6 +193,7 @@ class TopCoinsReport:
     usd_to_vnd: float
     coins: list[CoinProfitability] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    electricity_cost_usd_per_kwh: float = 0.0
 
 
 def format_hashrate_hs(hashrate_hs: float) -> str:
@@ -220,13 +259,28 @@ def estimate_daily_coin_reward(
     block_reward: float,
     block_time_s: float,
     pool_fee: float,
+    dev_fee: float = 0.0,
 ) -> float:
     if hashrate_hs <= 0 or net_hashrate_hs <= 0 or block_reward <= 0 or block_time_s <= 0:
         return 0.0
     blocks_per_day = 86400.0 / block_time_s
     daily_emission = blocks_per_day * block_reward
-    fee_factor = max(0.0, 1.0 - max(0.0, pool_fee))
-    return (hashrate_hs / net_hashrate_hs) * daily_emission * fee_factor
+    pool_factor = max(0.0, 1.0 - max(0.0, pool_fee))
+    dev_factor = max(0.0, 1.0 - max(0.0, dev_fee))
+    return (hashrate_hs / net_hashrate_hs) * daily_emission * pool_factor * dev_factor
+
+
+def _estimate_profile_power_w(
+    cfg: AppConfig,
+    hw: GpuHardwareInfo | None,
+    profile: PoolProfile,
+) -> float:
+    tier = resolve_tier_for_clock(cfg.gpu.lock_core_clock_mhz, hw)
+    digits = re.search(r"(\d+(?:\.\d+)?)", tier.approx_watts)
+    base_w = float(digits.group(1)) if digits else float(cfg.gpu.power_limit_w)
+    if profile.memory_clock_mode == "low" and cfg.gpu.low_mem_clock_mhz > 0:
+        return round(base_w * 0.88, 1)
+    return base_w
 
 
 def _default_get_json(url: str, timeout: int = 8) -> Any:
@@ -341,7 +395,14 @@ def fetch_kryptex_earnings(
             blk_reward = float(pool_info.get("block_reward", 0.0) or 0.0)
             blk_time = float(pool_info.get("block_time", 0.0) or 0.0)
             fee = float(pool_info.get("fee", 0.03) or 0.0)
-            daily_c = estimate_daily_coin_reward(hr_hs, net_hr, blk_reward, blk_time, fee)
+            dev_fee = (
+                miner_dev_fee(active_prof.miner, active_prof.algorithm, active_prof.pool_type)
+                if active_prof is not None
+                else 0.0
+            )
+            daily_c = estimate_daily_coin_reward(
+                hr_hs, net_hr, blk_reward, blk_time, fee, dev_fee=dev_fee
+            )
             if daily_c > 0:
                 est_daily_coins = daily_c
                 if active_price is not None:
@@ -373,12 +434,16 @@ def fetch_top_profitable_coins(
     hw: GpuHardwareInfo | None = None,
     live_hashrate_str: str | None = None,
     limit: int = 5,
-    usd_to_vnd: float = DEFAULT_USD_TO_VND,
+    usd_to_vnd: float | None = None,
     http_get_json: Callable[[str], Any] | None = None,
+    benchmarks: dict[str, ProfileBenchmark] | None = None,
+    live_power_w: float | None = None,
 ) -> TopCoinsReport:
-    """Fetch live Kryptex Pool prices & difficulty and rank the top N most profitable switchable coins."""
+    """Fetch live Kryptex Pool prices & difficulty and rank the top N coins by net daily profit."""
     getter = http_get_json or _default_get_json
     ref_hashrates = reference_hashrates_for_gpu(hw)
+    fx_vnd = cfg.profitability.usd_to_vnd if usd_to_vnd is None else usd_to_vnd
+    elec_rate = max(0.0, cfg.profitability.electricity_cost_usd_per_kwh)
 
     # Map each unique Kryptex ticker to a configured profile (prefer active_profile if present)
     ticker_profiles: dict[str, PoolProfile] = {}
@@ -427,7 +492,14 @@ def fetch_top_profitable_coins(
 
         is_active = prof.name == cfg.active_profile
         ref_hr = ref_hashrates.get(t, 0.0)
+        bm = lookup_benchmark(
+            benchmarks,
+            profile_name=prof.name,
+            lock_clock_mhz=cfg.gpu.lock_core_clock_mhz,
+            mem_clock_mode=prof.memory_clock_mode,
+        )
         is_live = False
+        has_bm = bm is not None
         if (
             is_active
             and live_hr_hs is not None
@@ -437,23 +509,40 @@ def fetch_top_profitable_coins(
             hr_hs = live_hr_hs
             hr_display = live_hashrate_str
             is_live = True
+        elif bm is not None and bm.hashrate_hs > 0:
+            hr_hs = bm.hashrate_hs
+            hr_display = format_hashrate_hs(hr_hs)
         else:
             hr_hs = ref_hr
             hr_display = format_hashrate_hs(hr_hs) if hr_hs > 0 else "N/A"
         if hr_hs <= 0:
             continue
 
+        if is_active and live_power_w is not None and live_power_w > 15.0:
+            est_power_w = float(live_power_w)
+        elif bm is not None and bm.power_w > 15.0:
+            est_power_w = bm.power_w
+        else:
+            est_power_w = _estimate_profile_power_w(cfg, hw, prof)
+
         try:
             net_hr = float(pool_info.get("net_hashrate", 0.0) or 0.0)
             blk_reward = float(pool_info.get("block_reward", 0.0) or 0.0)
             blk_time = float(pool_info.get("block_time", 0.0) or 0.0)
-            fee = float(pool_info.get("fee", 0.03) or 0.0)
+            raw_fee = pool_info.get("fee")
+            fee = 0.03 if raw_fee is None else float(raw_fee)
         except (TypeError, ValueError):
             continue
 
-        daily_coins = estimate_daily_coin_reward(hr_hs, net_hr, blk_reward, blk_time, fee)
+        dev_fee = miner_dev_fee(prof.miner, prof.algorithm, prof.pool_type)
+        daily_coins = estimate_daily_coin_reward(
+            hr_hs, net_hr, blk_reward, blk_time, fee, dev_fee=dev_fee
+        )
         daily_usd = daily_coins * price
         monthly_usd = daily_usd * 30.0
+        daily_power_cost = (est_power_w / 1000.0) * 24.0 * elec_rate
+        daily_net = daily_usd - daily_power_cost
+        monthly_net = daily_net * 30.0
         scored.append(
             CoinProfitability(
                 rank=0,
@@ -469,10 +558,16 @@ def fetch_top_profitable_coins(
                 est_daily_usd=daily_usd,
                 est_monthly_usd=monthly_usd,
                 is_active=is_active,
+                dev_fee=dev_fee,
+                est_power_w=est_power_w,
+                est_daily_power_cost_usd=daily_power_cost,
+                est_daily_net_usd=daily_net,
+                est_monthly_net_usd=monthly_net,
+                has_measured_benchmark=has_bm,
             )
         )
 
-    scored.sort(key=lambda item: item.est_daily_usd, reverse=True)
+    scored.sort(key=lambda item: item.net_daily_usd, reverse=True)
     ranked = [
         CoinProfitability(
             rank=idx + 1,
@@ -488,12 +583,19 @@ def fetch_top_profitable_coins(
             est_daily_usd=item.est_daily_usd,
             est_monthly_usd=item.est_monthly_usd,
             is_active=item.is_active,
+            dev_fee=item.dev_fee,
+            est_power_w=item.est_power_w,
+            est_daily_power_cost_usd=item.est_daily_power_cost_usd,
+            est_daily_net_usd=item.est_daily_net_usd,
+            est_monthly_net_usd=item.est_monthly_net_usd,
+            has_measured_benchmark=item.has_measured_benchmark,
         )
         for idx, item in enumerate(scored[: max(1, limit)])
     ]
     return TopCoinsReport(
         gpu_name=short_gpu_name(hw),
-        usd_to_vnd=usd_to_vnd,
+        usd_to_vnd=fx_vnd,
         coins=ranked,
         errors=errors,
+        electricity_cost_usd_per_kwh=elec_rate,
     )

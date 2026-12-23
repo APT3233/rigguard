@@ -190,6 +190,78 @@ class TestEarnings(unittest.TestCase):
             )
             self.assertNotIn("erg", [c.ticker for c in top_stale.coins])
 
+    def test_net_profit_ranking_subtracts_dev_fee_and_electricity_cost_and_uses_benchmarks(self) -> None:
+        from minner.benchmarks import ProfileBenchmark
+        from minner.earnings import miner_dev_fee
+
+        self.assertEqual(miner_dev_fee("krig", "pearl", "kryptex"), 0.0)
+        self.assertEqual(miner_dev_fee("rigel", "octopus", "kryptex"), 0.02)
+        self.assertEqual(miner_dev_fee("rigel", "autolykos2", "kryptex"), 0.01)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
+                    "electricity_cost_usd_per_kwh = 0.0",
+                    "electricity_cost_usd_per_kwh = 0.12",
+                ),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            cfg = load_config(cfg_path, secrets_path)
+
+            # Construct pool data where PRL (krig, 0% dev fee) and CFX (rigel/octopus, 2% dev fee)
+            # both produce exactly $1.00/day BEFORE dev fee & electricity at benchmark hashrates
+            # (with 0% pool fee for clean exact arithmetic).
+            # PRL benchmark: 100 TH/s @ 90W -> gross=$1.00, power=0.09*24*0.12=$0.2592 -> net=$0.7408
+            # CFX benchmark: 100 MH/s @ 150W -> after 2% dev fee gross=$0.98, power=0.15*24*0.12=$0.4320 -> net=$0.5480
+            pool_data = {
+                "prl": (1.0, 86400.0 * 100.0e12, 1.0, 1.0, 0.0),
+                "cfx": (1.0, 86400.0 * 100.0e6, 1.0, 1.0, 0.0),
+            }
+
+            def fake_get_json(url: str):
+                for t, (price, net_hr, blk_rew, blk_t, fee) in pool_data.items():
+                    if url.endswith(f"/api/v1/coin/{t}/price/chart"):
+                        return [{"timestamp": 1, "price": price}]
+                    if url.endswith(f"/{t}/api/v1/pool/info"):
+                        return {
+                            "net_hashrate": net_hr,
+                            "block_reward": blk_rew,
+                            "block_time": blk_t,
+                            "fee": fee,
+                        }
+                raise RuntimeError(f"Unavailable: {url}")
+
+            benchmarks = {
+                "kryptex_prl_sg@2000:low": ProfileBenchmark(
+                    "kryptex_prl_sg", 2000, "low", 100.0e12, 90.0, 10, 1000.0
+                ),
+                "kryptex_cfx_sg@2000:default": ProfileBenchmark(
+                    "kryptex_cfx_sg", 2000, "default", 100.0e6, 150.0, 10, 1000.0
+                ),
+            }
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            report = fetch_top_profitable_coins(
+                cfg=cfg,
+                hw=hw_5060,
+                live_hashrate_str=None,
+                limit=5,
+                http_get_json=fake_get_json,
+                benchmarks=benchmarks,
+            )
+            self.assertEqual([c.ticker for c in report.coins], ["prl", "cfx"])
+            prl, cfx = report.coins
+            self.assertTrue(prl.has_measured_benchmark)
+            self.assertTrue(cfx.has_measured_benchmark)
+            self.assertAlmostEqual(prl.est_daily_usd, 1.00, places=3)
+            self.assertAlmostEqual(prl.est_daily_power_cost_usd, 0.2592, places=3)
+            self.assertAlmostEqual(prl.net_daily_usd, 0.7408, places=3)
+            self.assertAlmostEqual(cfx.est_daily_usd, 0.98, places=3)
+            self.assertAlmostEqual(cfx.est_daily_power_cost_usd, 0.4320, places=3)
+            self.assertAlmostEqual(cfx.net_daily_usd, 0.5480, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
