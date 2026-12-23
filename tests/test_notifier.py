@@ -376,6 +376,62 @@ class TestNotifierAndController(unittest.TestCase):
             self.assertIn("zero_hashrate", sent_keys)
             self.assertNotIn(["systemctl", "stop", "gpu-miner.service"], commands)
 
+    def test_watchdog_executes_action_retune_live_without_restarting_miner(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            state_path = Path(tmp) / "state.json"
+
+            commands: list[list[str]] = []
+
+            def active_runner(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+                commands.append(cmd)
+                return (0, "", "")
+
+            ctrl = HostController("gpu-miner.service", state_path, runner=active_runner)
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+            runner = WatchdogRunner(
+                cfg=load_config(cfg_path, secrets_path),
+                controller=ctrl,
+                notifier=TelegramNotifier("", "", 300),
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=miner_env_path,
+            )
+
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            warm_gpu = GpuMetrics(76.5, 130.0, 2700, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.watchdog.read_gpu_metrics", return_value=warm_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="94.0 TH/s"),
+            ):
+                runner.step(now_ts=1000.0)
+                runner.step(now_ts=1025.0)
+
+            self.assertEqual(ctrl.load_state().thermal_step_offset, -1)
+            self.assertIn(["nvidia-smi", "-lgc", "300,2550"], commands)
+            self.assertIn(["nvidia-smi", "-pl", "150"], commands)
+            self.assertIn(["nvidia-smi", "-lmc", "810,810"], commands)
+            self.assertNotIn(["systemctl", "stop", "gpu-miner.service"], commands)
+            self.assertNotIn(["systemctl", "start", "gpu-miner.service"], commands)
+
 
 if __name__ == "__main__":
     unittest.main()

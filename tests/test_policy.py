@@ -254,6 +254,115 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(s3.mode, MinerMode.PAUSED_BOOT_DELAY)
         self.assertEqual(a3, Action.STOP)
 
+    def _make_high_tier_cfg(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "high.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0"),
+                encoding="utf-8",
+            )
+            return load_config(cfg_path, REPO_ROOT / "config" / "secrets.env.example")
+
+    def test_dynamic_soft_step_down_holds_20s_then_emits_retune_without_stopping_miner(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        high_cfg = self._make_high_tier_cfg()
+        hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+        state = WatchdogState(mode=MinerMode.MINING)
+
+        # Warm at 76.5C (>= 78 - 2) -> starts 20s soft-hot hold, no retune yet
+        s1, a1, alert1 = evaluate_policy(
+            state, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1000.0, hw=hw_5060
+        )
+        self.assertEqual(s1.mode, MinerMode.MINING)
+        self.assertEqual(a1, Action.NOOP)
+        self.assertIsNone(alert1)
+        self.assertEqual(s1.thermal_step_offset, 0)
+        self.assertEqual(s1.soft_hot_since, 1000.0)
+
+        # Held 20s -> emits Action.RETUNE with thermal_step_offset=-1, keeps MINING
+        s2, a2, alert2 = evaluate_policy(
+            s1, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1020.0, hw=hw_5060
+        )
+        self.assertEqual(s2.mode, MinerMode.MINING)
+        self.assertEqual(a2, Action.RETUNE)
+        self.assertEqual(s2.thermal_step_offset, -1)
+        self.assertIsNone(s2.soft_hot_since)
+        self.assertEqual(s2.last_step_change_at, 1020.0)
+        self.assertIsNotNone(alert2)
+        assert alert2 is not None
+        self.assertEqual(alert2.event_key, "thermal_step_down")
+
+        # RF3: Still 76.0C (< configured 78.0C ceiling) -> stays MINING, must NOT hard-trip PAUSED_THERMAL
+        s3, a3, _ = evaluate_policy(
+            s2, high_cfg, make_gpu(temp_c=76.0), make_nvme(), now_ts=1030.0, hw=hw_5060
+        )
+        self.assertEqual(s3.mode, MinerMode.MINING)
+        self.assertEqual(a3, Action.NOOP)
+
+    def test_hard_thermal_breach_always_preempts_soft_throttle(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        high_cfg = self._make_high_tier_cfg()
+        hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+        state = WatchdogState(mode=MinerMode.MINING)
+
+        s1, a1, alert1 = evaluate_policy(
+            state, high_cfg, make_gpu(temp_c=78.0), make_nvme(), now_ts=1000.0, hw=hw_5060
+        )
+        self.assertEqual(s1.mode, MinerMode.PAUSED_THERMAL)
+        self.assertEqual(a1, Action.STOP)
+        self.assertEqual(s1.thermal_step_offset, -1)
+        self.assertIsNotNone(alert1)
+
+    def test_dynamic_step_up_after_600s_cool_stability(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        high_cfg = self._make_high_tier_cfg()
+        hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+        state = WatchdogState(mode=MinerMode.MINING, thermal_step_offset=-1)
+
+        # Cool <= 78 - 8 = 70C at t=2000 -> starts hold
+        s1, a1, _ = evaluate_policy(
+            state, high_cfg, make_gpu(temp_c=69.5), make_nvme(), now_ts=2000.0, hw=hw_5060
+        )
+        self.assertEqual(a1, Action.NOOP)
+        self.assertEqual(s1.soft_cool_since, 2000.0)
+
+        # Brief warmth resets hold
+        s2, a2, _ = evaluate_policy(
+            s1, high_cfg, make_gpu(temp_c=71.0), make_nvme(), now_ts=2300.0, hw=hw_5060
+        )
+        self.assertEqual(a2, Action.NOOP)
+        self.assertIsNone(s2.soft_cool_since)
+
+        # Cool again at t=2400 -> held 599s still NOOP -> at 600s emits RETUNE back to offset 0
+        s3, _, _ = evaluate_policy(
+            s2, high_cfg, make_gpu(temp_c=69.0), make_nvme(), now_ts=2400.0, hw=hw_5060
+        )
+        s4, a4, _ = evaluate_policy(
+            s3, high_cfg, make_gpu(temp_c=69.0), make_nvme(), now_ts=2999.0, hw=hw_5060
+        )
+        self.assertEqual(a4, Action.NOOP)
+        self.assertEqual(s4.thermal_step_offset, -1)
+
+        s5, a5, alert5 = evaluate_policy(
+            s4, high_cfg, make_gpu(temp_c=69.0), make_nvme(), now_ts=3000.0, hw=hw_5060
+        )
+        self.assertEqual(s5.mode, MinerMode.MINING)
+        self.assertEqual(a5, Action.RETUNE)
+        self.assertEqual(s5.thermal_step_offset, 0)
+        self.assertIsNotNone(alert5)
+        assert alert5 is not None
+        self.assertEqual(alert5.event_key, "thermal_step_up")
+
 
 if __name__ == "__main__":
     unittest.main()

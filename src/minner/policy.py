@@ -7,7 +7,8 @@ from enum import Enum
 from typing import Any
 
 from minner.config import AppConfig
-from minner.telemetry import GpuMetrics, NvmeTemps
+from minner.gpu_tiers import can_step_down, resolve_effective_tuning
+from minner.telemetry import GpuHardwareInfo, GpuMetrics, NvmeTemps
 
 
 class MinerMode(str, Enum):
@@ -25,6 +26,7 @@ class Action(str, Enum):
     NOOP = "NOOP"
     START = "START"
     STOP = "STOP"
+    RETUNE = "RETUNE"
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,10 @@ class WatchdogState:
     manual_pause_until: float | None = None
     consecutive_telemetry_errors: int = 0
     boot_delay_bypassed_at: float | None = None
+    thermal_step_offset: int = 0
+    soft_hot_since: float | None = None
+    soft_cool_since: float | None = None
+    last_step_change_at: float | None = None
     last_reason: str = "Initial safe paused state"
     updated_at: float = 0.0
 
@@ -55,6 +61,10 @@ class WatchdogState:
             "manual_pause_until": self.manual_pause_until,
             "consecutive_telemetry_errors": self.consecutive_telemetry_errors,
             "boot_delay_bypassed_at": self.boot_delay_bypassed_at,
+            "thermal_step_offset": self.thermal_step_offset,
+            "soft_hot_since": self.soft_hot_since,
+            "soft_cool_since": self.soft_cool_since,
+            "last_step_change_at": self.last_step_change_at,
             "last_reason": self.last_reason,
             "updated_at": self.updated_at,
         }
@@ -81,6 +91,18 @@ class WatchdogState:
             boot_delay_bypassed_at=(
                 float(data["boot_delay_bypassed_at"])
                 if data.get("boot_delay_bypassed_at") is not None
+                else None
+            ),
+            thermal_step_offset=min(0, int(data.get("thermal_step_offset", 0))),
+            soft_hot_since=(
+                float(data["soft_hot_since"]) if data.get("soft_hot_since") is not None else None
+            ),
+            soft_cool_since=(
+                float(data["soft_cool_since"]) if data.get("soft_cool_since") is not None else None
+            ),
+            last_step_change_at=(
+                float(data["last_step_change_at"])
+                if data.get("last_step_change_at") is not None
                 else None
             ),
             last_reason=str(data.get("last_reason", "")),
@@ -110,6 +132,33 @@ def _thermal_resume_safe(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> bo
     return gpu_ok and comp_ok and s1_ok
 
 
+def _soft_hot_reason(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> str | None:
+    gpu_soft = cfg.thermal.gpu_stop_c - cfg.thermal.soft_throttle_margin_c
+    if gpu.temp_c >= gpu_soft:
+        return f"GPU {gpu.temp_c:.1f}C >= soft limit {gpu_soft:.1f}C"
+    if (
+        cfg.thermal.nvme_monitoring
+        and nvme.sensor1_c is not None
+        and nvme.sensor1_c >= (cfg.thermal.nvme_sensor1_stop_c - 1.5)
+    ):
+        return (
+            f"NVMe Sensor 1 {nvme.sensor1_c:.1f}C >= soft limit "
+            f"{cfg.thermal.nvme_sensor1_stop_c - 1.5:.1f}C"
+        )
+    return None
+
+
+def _soft_cool_safe(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> bool:
+    gpu_cool_limit = cfg.thermal.gpu_stop_c - cfg.thermal.step_up_margin_c
+    if gpu.temp_c > gpu_cool_limit:
+        return False
+    if not cfg.thermal.nvme_monitoring:
+        return True
+    comp_ok = nvme.composite_c <= cfg.thermal.nvme_composite_resume_c
+    s1_ok = nvme.sensor1_c is None or nvme.sensor1_c <= cfg.thermal.nvme_sensor1_resume_c
+    return comp_ok and s1_ok
+
+
 def evaluate_policy(
     state: WatchdogState,
     cfg: AppConfig,
@@ -117,9 +166,12 @@ def evaluate_policy(
     nvme: NvmeTemps | None,
     now_ts: float,
     uptime_seconds: float | None = None,
+    hw: GpuHardwareInfo | None = None,
 ) -> tuple[WatchdogState, Action, AlertEvent | None]:
     """Compute next WatchdogState, OS action, and optional alert purely from inputs."""
     bypass_ts = state.boot_delay_bypassed_at
+    step_offset = min(0, state.thermal_step_offset)
+    last_step_at = state.last_step_change_at
 
     # 1. Circuit breaker lock can only be cleared by explicit operator `minner unlock`.
     if state.mode == MinerMode.LOCKED_THERMAL:
@@ -128,6 +180,8 @@ def evaluate_policy(
                 mode=MinerMode.LOCKED_THERMAL,
                 thermal_trip_timestamps=state.thermal_trip_timestamps,
                 boot_delay_bypassed_at=bypass_ts,
+                thermal_step_offset=step_offset,
+                last_step_change_at=last_step_at,
                 last_reason=state.last_reason,
                 updated_at=now_ts,
             ),
@@ -144,6 +198,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=state.thermal_trip_timestamps,
                     manual_pause_until=state.manual_pause_until,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=state.last_reason,
                     updated_at=now_ts,
                 ),
@@ -172,6 +228,8 @@ def evaluate_policy(
                     manual_pause_until=None,
                     consecutive_telemetry_errors=0,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=f"Waiting after reboot ({mins}m {secs:02d}s remaining)",
                     updated_at=now_ts,
                 ),
@@ -200,6 +258,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=state.thermal_trip_timestamps,
                     consecutive_telemetry_errors=errs,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=reason,
                     updated_at=now_ts,
                 ),
@@ -215,6 +275,10 @@ def evaluate_policy(
                 manual_pause_until=state.manual_pause_until,
                 consecutive_telemetry_errors=errs,
                 boot_delay_bypassed_at=bypass_ts,
+                thermal_step_offset=step_offset,
+                soft_hot_since=state.soft_hot_since,
+                soft_cool_since=state.soft_cool_since,
+                last_step_change_at=last_step_at,
                 last_reason=f"Transient telemetry error ({errs}/{cfg.thermal.max_telemetry_errors})",
                 updated_at=now_ts,
             ),
@@ -226,11 +290,17 @@ def evaluate_policy(
     window_start = now_ts - cfg.thermal.breaker_window_seconds
     trips = [t for t in state.thermal_trip_timestamps if t >= window_start]
 
-    # 5. Thermal breach check.
+    # 5. Hard thermal breach check (always preempts soft throttling).
     breach = _thermal_breach_reason(cfg, gpu, nvme)
     if breach is not None:
         if state.mode == MinerMode.MINING:
             trips.append(now_ts)
+            next_offset = (
+                step_offset - 1
+                if cfg.thermal.dynamic_throttle_enabled
+                and can_step_down(cfg.gpu.lock_core_clock_mhz, step_offset, hw)
+                else step_offset
+            )
             if len(trips) >= cfg.thermal.breaker_max_trips:
                 reason = (
                     f"Thermal circuit breaker tripped ({len(trips)}x in "
@@ -241,6 +311,8 @@ def evaluate_policy(
                         mode=MinerMode.LOCKED_THERMAL,
                         thermal_trip_timestamps=trips,
                         boot_delay_bypassed_at=bypass_ts,
+                        thermal_step_offset=next_offset,
+                        last_step_change_at=now_ts if next_offset != step_offset else last_step_at,
                         last_reason=reason,
                         updated_at=now_ts,
                     ),
@@ -258,6 +330,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=trips,
                     cooldown_since=None,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=next_offset,
+                    last_step_change_at=now_ts if next_offset != step_offset else last_step_at,
                     last_reason=reason,
                     updated_at=now_ts,
                 ),
@@ -274,6 +348,8 @@ def evaluate_policy(
                 thermal_trip_timestamps=trips,
                 cooldown_since=None,
                 boot_delay_bypassed_at=bypass_ts,
+                thermal_step_offset=step_offset,
+                last_step_change_at=last_step_at,
                 last_reason=f"Waiting for safe temperature: {breach}",
                 updated_at=now_ts,
             ),
@@ -290,6 +366,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=trips,
                     cooldown_since=None,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=(
                         f"Cooling down (GPU={gpu.temp_c:.1f}C, "
                         f"NVMe S1={nvme.sensor1_c}C, Comp={nvme.composite_c:.1f}C)"
@@ -310,6 +388,8 @@ def evaluate_policy(
                         thermal_trip_timestamps=trips,
                         cooldown_since=since,
                         boot_delay_bypassed_at=bypass_ts,
+                        thermal_step_offset=step_offset,
+                        last_step_change_at=last_step_at,
                         last_reason=f"Thermal cooldown holding ({remaining}s remaining)",
                         updated_at=now_ts,
                     ),
@@ -330,6 +410,8 @@ def evaluate_policy(
                 thermal_trip_timestamps=trips,
                 vram_clear_since=None,
                 boot_delay_bypassed_at=bypass_ts,
+                thermal_step_offset=step_offset,
+                last_step_change_at=last_step_at,
                 last_reason=reason,
                 updated_at=now_ts,
             ),
@@ -345,6 +427,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=trips,
                     vram_clear_since=None,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=(
                         f"Waiting for external VRAM <= {cfg.gpu.vram_resume_threshold_mib} MiB "
                         f"(current: {gpu.external_vram_mib} MiB)"
@@ -364,6 +448,8 @@ def evaluate_policy(
                     thermal_trip_timestamps=trips,
                     vram_clear_since=since,
                     boot_delay_bypassed_at=bypass_ts,
+                    thermal_step_offset=step_offset,
+                    last_step_change_at=last_step_at,
                     last_reason=f"External VRAM clear; resuming in {remaining}s",
                     updated_at=now_ts,
                 ),
@@ -371,13 +457,107 @@ def evaluate_policy(
                 None,
             )
 
-    # 8. All checks passed -> mine!
+    # 8. All checks passed -> mine (with optional dynamic thermal step-down / step-up).
     if state.mode == MinerMode.MINING:
+        if cfg.thermal.dynamic_throttle_enabled:
+            hot_reason = _soft_hot_reason(cfg, gpu, nvme)
+            if hot_reason is not None and can_step_down(cfg.gpu.lock_core_clock_mhz, step_offset, hw):
+                hot_since = state.soft_hot_since if state.soft_hot_since is not None else now_ts
+                if (now_ts - hot_since) >= cfg.thermal.soft_throttle_hold_seconds:
+                    new_offset = step_offset - 1
+                    eff_clk, eff_pl, eff_tier = resolve_effective_tuning(cfg, new_offset, hw)
+                    reason = (
+                        f"Dynamic thermal step-down to {eff_tier.label} ({eff_clk} MHz / {eff_pl}W): "
+                        f"{hot_reason}"
+                    )
+                    return (
+                        WatchdogState(
+                            mode=MinerMode.MINING,
+                            thermal_trip_timestamps=trips,
+                            boot_delay_bypassed_at=bypass_ts,
+                            thermal_step_offset=new_offset,
+                            soft_hot_since=None,
+                            soft_cool_since=None,
+                            last_step_change_at=now_ts,
+                            last_reason=reason,
+                            updated_at=now_ts,
+                        ),
+                        Action.RETUNE,
+                        AlertEvent(
+                            event_key="thermal_step_down",
+                            severity="INFO",
+                            message=f"[minner] Soft-throttled live (0s downtime): {reason}",
+                        ),
+                    )
+                return (
+                    WatchdogState(
+                        mode=MinerMode.MINING,
+                        thermal_trip_timestamps=trips,
+                        boot_delay_bypassed_at=bypass_ts,
+                        thermal_step_offset=step_offset,
+                        soft_hot_since=hot_since,
+                        soft_cool_since=None,
+                        last_step_change_at=last_step_at,
+                        last_reason=f"Approaching thermal ceiling ({hot_reason}); holding before step-down",
+                        updated_at=now_ts,
+                    ),
+                    Action.NOOP,
+                    None,
+                )
+
+            if step_offset < 0 and _soft_cool_safe(cfg, gpu, nvme):
+                cool_since = state.soft_cool_since if state.soft_cool_since is not None else now_ts
+                if (now_ts - cool_since) >= cfg.thermal.step_up_hold_seconds:
+                    new_offset = step_offset + 1
+                    eff_clk, eff_pl, eff_tier = resolve_effective_tuning(cfg, new_offset, hw)
+                    reason = (
+                        f"Dynamic thermal step-up to {eff_tier.label} ({eff_clk} MHz / {eff_pl}W) "
+                        f"after cool stability (GPU {gpu.temp_c:.1f}C)"
+                    )
+                    return (
+                        WatchdogState(
+                            mode=MinerMode.MINING,
+                            thermal_trip_timestamps=trips,
+                            boot_delay_bypassed_at=bypass_ts,
+                            thermal_step_offset=new_offset,
+                            soft_hot_since=None,
+                            soft_cool_since=None,
+                            last_step_change_at=now_ts,
+                            last_reason=reason,
+                            updated_at=now_ts,
+                        ),
+                        Action.RETUNE,
+                        AlertEvent(
+                            event_key="thermal_step_up",
+                            severity="INFO",
+                            message=f"[minner] Stepped clock back up live: {reason}",
+                        ),
+                    )
+                return (
+                    WatchdogState(
+                        mode=MinerMode.MINING,
+                        thermal_trip_timestamps=trips,
+                        boot_delay_bypassed_at=bypass_ts,
+                        thermal_step_offset=step_offset,
+                        soft_hot_since=None,
+                        soft_cool_since=cool_since,
+                        last_step_change_at=last_step_at,
+                        last_reason="Mining normally (stepped down; cooling stable before step-up)",
+                        updated_at=now_ts,
+                    ),
+                    Action.NOOP,
+                    None,
+                )
+
         return (
             WatchdogState(
                 mode=MinerMode.MINING,
                 thermal_trip_timestamps=trips,
                 boot_delay_bypassed_at=bypass_ts,
+                thermal_step_offset=step_offset,
+                soft_hot_since=None,
+                soft_cool_since=None,
+                last_step_change_at=last_step_at,
                 last_reason="Mining normally within thermal and VRAM limits",
                 updated_at=now_ts,
             ),
@@ -390,6 +570,10 @@ def evaluate_policy(
             mode=MinerMode.MINING,
             thermal_trip_timestamps=trips,
             boot_delay_bypassed_at=bypass_ts,
+            thermal_step_offset=step_offset,
+            soft_hot_since=None,
+            soft_cool_since=None,
+            last_step_change_at=last_step_at,
             last_reason="Started/resumed mining cleanly",
             updated_at=now_ts,
         ),

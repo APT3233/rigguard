@@ -14,7 +14,7 @@ import time
 from minner.cli import write_miner_env
 from minner.config import AppConfig, build_miner_command, load_config, validate_live_config
 from minner.controller import HostController, create_controller
-from minner.gpu_tiers import resolve_target_mem_clock_mhz
+from minner.gpu_tiers import resolve_effective_tuning, resolve_target_mem_clock_mhz
 from minner.notifier import TelegramNotifier
 from minner.platform_paths import default_paths_for_platform
 from minner.policy import Action, MinerMode, WatchdogState, evaluate_policy
@@ -26,8 +26,10 @@ from minner.telegram_bot import (
     format_telegram_status_html,
 )
 from minner.telemetry import (
+    GpuHardwareInfo,
     TelemetryError,
     is_nonzero_hashrate,
+    read_gpu_hardware_info,
     read_gpu_metrics,
     read_nvme_temps,
     read_recent_hashrate,
@@ -59,6 +61,7 @@ class WatchdogRunner:
         self._miner_env_path = miner_env_path
         self._custom_uptime_reader = uptime_reader
         self._running = True
+        self._gpu_hw: GpuHardwareInfo | None = None
         self._missing_hashrate_since: float | None = None
         self._zero_hashrate_restart_timestamps: list[float] = []
         self._last_summary_at: float | None = None
@@ -91,6 +94,8 @@ class WatchdogRunner:
         else:
             uptime = None
         self._reload_config_if_possible()
+        if self._gpu_hw is None:
+            self._gpu_hw = read_gpu_hardware_info()
 
         with self.controller.state_lock():
             state = self.controller.load_state()
@@ -110,6 +115,7 @@ class WatchdogRunner:
                 nvme,
                 now,
                 uptime_seconds=uptime,
+                hw=self._gpu_hw,
             )
             leaving_mining = state.mode == MinerMode.MINING and new_state.mode != MinerMode.MINING
 
@@ -130,10 +136,13 @@ class WatchdogRunner:
                 elif action == Action.START or not self.controller.is_miner_running():
                     if self._miner_env_path is not None:
                         write_miner_env(self.cfg, self._miner_env_path)
+                    eff_clk, eff_pl, _ = resolve_effective_tuning(
+                        self.cfg, new_state.thermal_step_offset, self._gpu_hw
+                    )
                     self.controller.apply_mining_tuning(
-                        power_limit_w=self.cfg.gpu.power_limit_w,
+                        power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
-                        lock_clock_mhz=self.cfg.gpu.lock_core_clock_mhz,
+                        lock_clock_mhz=eff_clk,
                         lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
                     )
                     binary_path, miner_args = build_miner_command(self.cfg)
@@ -152,6 +161,16 @@ class WatchdogRunner:
                         )
                     if self._missing_hashrate_since is None:
                         self._missing_hashrate_since = now
+                elif action == Action.RETUNE:
+                    eff_clk, eff_pl, _ = resolve_effective_tuning(
+                        self.cfg, new_state.thermal_step_offset, self._gpu_hw
+                    )
+                    self.controller.apply_mining_tuning(
+                        power_limit_w=eff_pl,
+                        min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
+                        lock_clock_mhz=eff_clk,
+                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                    )
             else:
                 self._missing_hashrate_since = None
                 if action == Action.STOP or leaving_mining or self.controller.is_miner_running():
@@ -226,10 +245,13 @@ class WatchdogRunner:
                         if self._miner_env_path is not None:
                             write_miner_env(self.cfg, self._miner_env_path)
                         self.controller.stop_miner()
+                        eff_clk, eff_pl, _ = resolve_effective_tuning(
+                            self.cfg, cur_state.thermal_step_offset, self._gpu_hw
+                        )
                         self.controller.apply_mining_tuning(
-                            power_limit_w=self.cfg.gpu.power_limit_w,
+                            power_limit_w=eff_pl,
                             min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
-                            lock_clock_mhz=self.cfg.gpu.lock_core_clock_mhz,
+                            lock_clock_mhz=eff_clk,
                             lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
                         )
                         binary_path, miner_args = build_miner_command(self.cfg)

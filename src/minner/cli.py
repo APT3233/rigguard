@@ -266,6 +266,7 @@ def cmd_unlock(
             thermal_trip_timestamps=[],
             manual_pause_until=None,
             boot_delay_bypassed_at=now,
+            thermal_step_offset=0,
             last_reason="Thermal circuit breaker manually unlocked by operator",
             updated_at=now,
         )
@@ -361,6 +362,7 @@ def cmd_switch(
             manual_pause_until=state.manual_pause_until,
             consecutive_telemetry_errors=state.consecutive_telemetry_errors,
             boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+            thermal_step_offset=0,
             last_reason=f"Switched active profile to '{prof.name}' (mode preserved: {state.mode.value})",
             updated_at=now,
         )
@@ -436,10 +438,26 @@ def cmd_set_clock(
                     manual_pause_until=state.manual_pause_until,
                     consecutive_telemetry_errors=state.consecutive_telemetry_errors,
                     boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+                    thermal_step_offset=0,
                     last_reason=(
                         f"Set tier {tier.label} ({clock_mhz} MHz, PL {target_pl}W, "
                         f"GPU stop {tier.gpu_stop_c:.0f}C, SSD stop {tier.nvme_sensor1_stop_c:.0f}C)"
                     ),
+                    updated_at=now,
+                )
+            )
+        elif state.thermal_step_offset != 0:
+            controller.save_state(
+                WatchdogState(
+                    mode=state.mode,
+                    thermal_trip_timestamps=state.thermal_trip_timestamps,
+                    cooldown_since=state.cooldown_since,
+                    vram_clear_since=state.vram_clear_since,
+                    manual_pause_until=state.manual_pause_until,
+                    consecutive_telemetry_errors=state.consecutive_telemetry_errors,
+                    boot_delay_bypassed_at=state.boot_delay_bypassed_at,
+                    thermal_step_offset=0,
+                    last_reason=state.last_reason,
                     updated_at=now,
                 )
             )
