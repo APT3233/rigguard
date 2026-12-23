@@ -685,6 +685,112 @@ class TestNotifierAndController(unittest.TestCase):
                 runner.step(now_ts=1200.0)
                 self.assertEqual(fetch_calls, 0)
 
+    def test_controller_applies_and_resets_nvml_oc_offsets_and_blocks_mem_oc_with_low_mem_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            oc_calls: list[tuple[int, int]] = []
+            ctrl = HostController(
+                "gpu-miner.service",
+                Path(tmp) / "state.json",
+                runner=FakeRunner(),
+                nvml_applier=lambda c, m: (oc_calls.append((c, m)) or (True, "ok")),
+            )
+            ok = ctrl.apply_mining_tuning(
+                150, 300, 2700, lock_mem_clock_mhz=None, core_offset_mhz=200, mem_offset_mhz=1000
+            )
+            self.assertTrue(ok)
+            self.assertEqual(oc_calls[-1], (200, 1000))
+
+            # When low mem clock (810 MHz) is active, mem_offset_mhz must be forced to 0
+            ctrl.apply_mining_tuning(
+                150, 300, 2700, lock_mem_clock_mhz=810, core_offset_mhz=200, mem_offset_mhz=1000
+            )
+            self.assertEqual(oc_calls[-1], (200, 0))
+
+            # reset_gpu_clocks ALWAYS resets NVML offsets to (0, 0)
+            ctrl.reset_gpu_clocks(default_power_limit_w=180)
+            self.assertEqual(oc_calls[-1], (0, 0))
+
+            # Non-fatal if NVML fails
+            ctrl_fail = HostController(
+                "gpu-miner.service",
+                Path(tmp) / "state2.json",
+                runner=FakeRunner(),
+                nvml_applier=lambda c, m: (False, "Not supported"),
+            )
+            self.assertTrue(
+                ctrl_fail.apply_mining_tuning(
+                    150, 300, 2700, core_offset_mhz=150, mem_offset_mhz=500
+                )
+            )
+
+    def test_watchdog_drops_oc_on_thermal_step_down_and_auto_disables_on_locked_thermal(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                (REPO_ROOT / "config" / "config.example.toml")
+                .read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0")
+                .replace("oc_offset_enabled = false", "oc_offset_enabled = true")
+                .replace("core_clock_offset_mhz = 0", "core_clock_offset_mhz = 200")
+                .replace("mem_clock_offset_mhz = 0", "mem_clock_offset_mhz = 1000"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            state_path = Path(tmp) / "state.json"
+
+            oc_calls: list[tuple[int, int]] = []
+            ctrl = HostController(
+                "gpu-miner.service",
+                state_path,
+                runner=FakeRunner(),
+                nvml_applier=lambda c, m: (oc_calls.append((c, m)) or (True, "ok")),
+            )
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+            runner = WatchdogRunner(
+                cfg=load_config(cfg_path, secrets_path),
+                controller=ctrl,
+                notifier=TelegramNotifier("", "", 0),
+                config_path=cfg_path,
+                secrets_path=secrets_path,
+                miner_env_path=Path(tmp) / "miner.env",
+            )
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            warm_gpu = GpuMetrics(76.5, 140.0, 2700, 1500, 16311, 0, 1500)
+            hot_gpu = GpuMetrics(79.0, 145.0, 2700, 1500, 16311, 0, 1500)
+            safe_nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.watchdog.read_gpu_metrics", return_value=warm_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="95.0 TH/s"),
+            ):
+                runner.step(now_ts=1000.0)
+                runner.step(now_ts=1025.0)
+            # Soft step-down dropped NVML OC offsets to (0, 0) live
+            self.assertEqual(oc_calls[-1], (0, 0))
+
+            # 3rd thermal trip -> LOCKED_THERMAL must auto-disable oc_offset_enabled in config.toml
+            ctrl.save_state(
+                WatchdogState(mode=MinerMode.MINING, thermal_trip_timestamps=[1000.0, 1100.0])
+            )
+            with (
+                patch("minner.watchdog.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.watchdog.read_gpu_metrics", return_value=hot_gpu),
+                patch("minner.watchdog.read_nvme_temps", return_value=safe_nvme),
+                patch("minner.watchdog.read_recent_hashrate", return_value="95.0 TH/s"),
+            ):
+                runner.step(now_ts=1200.0)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.LOCKED_THERMAL)
+            self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+            self.assertEqual(oc_calls[-1], (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

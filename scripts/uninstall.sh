@@ -29,6 +29,9 @@ systemctl disable --now gpu-miner-watchdog.service 2>/dev/null || true
 systemctl disable --now gpu-miner.service 2>/dev/null || true
 
 echo "[2/5] Resetting RTX 5060 Ti clocks and power limit to factory defaults (180W)..."
+if [[ -d /opt/gpu-miner/src/minner ]] && command -v python3 >/dev/null 2>&1; then
+  PYTHONPATH=/opt/gpu-miner/src python3 -c "from minner.nvml_oc import reset_nvml_clock_offsets; reset_nvml_clock_offsets()" 2>/dev/null || true
+fi
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi -rgc || true
   nvidia-smi -rmc || true

@@ -280,7 +280,33 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(cfg.thermal.dynamic_throttle_enabled)
             self.assertTrue(cfg.alerts.zero_hashrate_auto_restart)
             self.assertFalse(cfg.profitability.auto_switch_enabled)
+            self.assertFalse(cfg.gpu.oc_offset_enabled)
+            self.assertEqual(cfg.gpu.core_clock_offset_mhz, 0)
+            self.assertEqual(cfg.gpu.mem_clock_offset_mhz, 0)
+            self.assertEqual(cfg.secrets.oc_unlock_pass, "")
             self.assertEqual(validate_live_config(cfg), [])
+
+    def test_parses_oc_unlock_pass_and_rejects_unsafe_oc_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets = Path(tmp) / "secrets.env"
+            secrets.write_text(
+                "MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\nOC_UNLOCK_PASS=987654\n",
+                encoding="utf-8",
+            )
+            cfg_ok = load_config(EXAMPLE_CONFIG, secrets)
+            self.assertEqual(cfg_ok.secrets.oc_unlock_pass, "987654")
+            self.assertEqual(validate_live_config(cfg_ok), [])
+
+            bad_cfg_path = Path(tmp) / "bad_oc.toml"
+            bad_cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8")
+                .replace("core_clock_offset_mhz = 0", "core_clock_offset_mhz = 600")
+                .replace("mem_clock_offset_mhz = 0", "mem_clock_offset_mhz = 4000"),
+                encoding="utf-8",
+            )
+            errs = validate_live_config(load_config(bad_cfg_path, secrets))
+            self.assertTrue(any("core_clock_offset_mhz" in e for e in errs), f"Got: {errs}")
+            self.assertTrue(any("mem_clock_offset_mhz" in e for e in errs), f"Got: {errs}")
 
 
 if __name__ == "__main__":

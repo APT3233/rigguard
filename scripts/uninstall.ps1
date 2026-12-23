@@ -56,6 +56,13 @@ if ($NvidiaSmi) {
             if ($plOut) { $DefaultPl = [int][Math]::Round([double]$plOut.Trim()) }
         } catch {}
     }
+    $PyExe = Get-Command "python" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+    if ($PyExe -and (Test-Path (Join-Path $BaseDir "src\minner\nvml_oc.py"))) {
+        try {
+            $env:PYTHONPATH = (Join-Path $BaseDir "src")
+            & $PyExe -c "from minner.nvml_oc import reset_nvml_clock_offsets; reset_nvml_clock_offsets()" 2>$null | Out-Null
+        } catch {}
+    }
     & $NvidiaSmi -rgc | Out-Null
     & $NvidiaSmi -rmc | Out-Null
     & $NvidiaSmi -pl $DefaultPl | Out-Null

@@ -13,7 +13,7 @@ import sys
 import time
 
 from minner.benchmarks import BenchmarkStore
-from minner.cli import cmd_switch, write_miner_env
+from minner.cli import cmd_set_oc_offset, cmd_switch, write_miner_env
 from minner.config import AppConfig, build_miner_command, load_config, validate_live_config
 from minner.controller import HostController, create_controller
 from minner.earnings import (
@@ -24,6 +24,7 @@ from minner.earnings import (
 )
 from minner.gpu_tiers import resolve_effective_tuning, resolve_target_mem_clock_mhz
 from minner.notifier import TelegramNotifier
+from minner.nvml_oc import resolve_target_oc_offsets
 from minner.platform_paths import default_paths_for_platform
 from minner.policy import Action, MinerMode, WatchdogState, evaluate_policy
 from minner.profit_switcher import evaluate_profit_switch
@@ -74,7 +75,7 @@ class WatchdogRunner:
         self._missing_hashrate_since: float | None = None
         self._zero_hashrate_restart_timestamps: list[float] = []
         self._mining_started_at: float | None = None
-        self._mining_tuning_key: tuple[str, int, str] | None = None
+        self._mining_tuning_key: tuple[str, int, str, int, int] | None = None
         self._last_benchmark_at: float | None = None
         self._last_profit_check_at: float | None = None
         self._benchmarks = BenchmarkStore(controller.state_file.parent / "benchmarks.json")
@@ -161,11 +162,18 @@ class WatchdogRunner:
                     )
                     mem_lock = resolve_target_mem_clock_mhz(self.cfg)
                     eff_mem_mode = "low" if mem_lock is not None else "default"
+                    core_off, mem_off = resolve_target_oc_offsets(
+                        self.cfg,
+                        thermal_step_offset=new_state.thermal_step_offset,
+                        lock_mem_clock_mhz=mem_lock,
+                    )
                     self.controller.apply_mining_tuning(
                         power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=eff_clk,
                         lock_mem_clock_mhz=mem_lock,
+                        core_offset_mhz=core_off,
+                        mem_offset_mhz=mem_off,
                     )
                     binary_path, miner_args = build_miner_command(self.cfg)
                     started = self.controller.start_miner(
@@ -184,30 +192,45 @@ class WatchdogRunner:
                     if self._missing_hashrate_since is None:
                         self._missing_hashrate_since = now
                     self._mining_started_at = now
-                    self._mining_tuning_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
+                    self._mining_tuning_key = (
+                        self.cfg.active_profile, eff_clk, eff_mem_mode, core_off, mem_off
+                    )
                 elif action == Action.RETUNE:
                     eff_clk, eff_pl, _ = resolve_effective_tuning(
                         self.cfg, new_state.thermal_step_offset, self._gpu_hw
                     )
                     mem_lock = resolve_target_mem_clock_mhz(self.cfg)
                     eff_mem_mode = "low" if mem_lock is not None else "default"
+                    core_off, mem_off = resolve_target_oc_offsets(
+                        self.cfg,
+                        thermal_step_offset=new_state.thermal_step_offset,
+                        lock_mem_clock_mhz=mem_lock,
+                    )
                     self.controller.apply_mining_tuning(
                         power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=eff_clk,
                         lock_mem_clock_mhz=mem_lock,
+                        core_offset_mhz=core_off,
+                        mem_offset_mhz=mem_off,
                     )
                     # Reset warmup so pre-retune metrics never poison the new clock's EMA benchmark
                     self._mining_started_at = now
-                    self._mining_tuning_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
+                    self._mining_tuning_key = (
+                        self.cfg.active_profile, eff_clk, eff_mem_mode, core_off, mem_off
+                    )
                 else:
                     eff_clk, _, _ = resolve_effective_tuning(
                         self.cfg, new_state.thermal_step_offset, self._gpu_hw
                     )
-                    eff_mem_mode = (
-                        "low" if resolve_target_mem_clock_mhz(self.cfg) is not None else "default"
+                    mem_lock = resolve_target_mem_clock_mhz(self.cfg)
+                    eff_mem_mode = "low" if mem_lock is not None else "default"
+                    core_off, mem_off = resolve_target_oc_offsets(
+                        self.cfg,
+                        thermal_step_offset=new_state.thermal_step_offset,
+                        lock_mem_clock_mhz=mem_lock,
                     )
-                    cur_key = (self.cfg.active_profile, eff_clk, eff_mem_mode)
+                    cur_key = (self.cfg.active_profile, eff_clk, eff_mem_mode, core_off, mem_off)
                     if self._mining_started_at is None or self._mining_tuning_key != cur_key:
                         self._mining_started_at = now
                         self._mining_tuning_key = cur_key
@@ -220,6 +243,22 @@ class WatchdogRunner:
                     self.controller.reset_gpu_clocks(self.cfg.gpu.default_power_limit_w)
 
             self.controller.save_state(new_state)
+
+        # Auto-disable OC in config if thermal circuit breaker just locked
+        if (
+            new_state.mode == MinerMode.LOCKED_THERMAL
+            and self.cfg.gpu.oc_offset_enabled
+            and self._config_path is not None
+            and self._secrets_path is not None
+        ):
+            cmd_set_oc_offset(
+                self._config_path,
+                self._secrets_path,
+                self.controller,
+                enabled=False,
+                now_ts=now,
+            )
+            self._reload_config_if_possible()
 
         if alert is not None:
             LOGGER.warning("Alert [%s]: %s", alert.severity, alert.message)
@@ -303,11 +342,15 @@ class WatchdogRunner:
             if rc == 0:
                 self._reload_config_if_possible()
                 eff_clk, _, _ = resolve_effective_tuning(self.cfg, 0, self._gpu_hw)
-                eff_mem_mode = (
-                    "low" if resolve_target_mem_clock_mhz(self.cfg) is not None else "default"
+                mem_lock = resolve_target_mem_clock_mhz(self.cfg)
+                eff_mem_mode = "low" if mem_lock is not None else "default"
+                core_off, mem_off = resolve_target_oc_offsets(
+                    self.cfg, thermal_step_offset=0, lock_mem_clock_mhz=mem_lock
                 )
                 self._mining_started_at = now
-                self._mining_tuning_key = (decision.target_profile, eff_clk, eff_mem_mode)
+                self._mining_tuning_key = (
+                    decision.target_profile, eff_clk, eff_mem_mode, core_off, mem_off
+                )
                 self._missing_hashrate_since = now
                 self.notifier.send(
                     "auto_profit_switch",
@@ -434,11 +477,19 @@ class WatchdogRunner:
                     eff_clk, eff_pl, _ = resolve_effective_tuning(
                         self.cfg, cur_state.thermal_step_offset, self._gpu_hw
                     )
+                    mem_lock = resolve_target_mem_clock_mhz(self.cfg)
+                    core_off, mem_off = resolve_target_oc_offsets(
+                        self.cfg,
+                        thermal_step_offset=cur_state.thermal_step_offset,
+                        lock_mem_clock_mhz=mem_lock,
+                    )
                     self.controller.apply_mining_tuning(
                         power_limit_w=eff_pl,
                         min_clock_mhz=self.cfg.gpu.min_core_clock_mhz,
                         lock_clock_mhz=eff_clk,
-                        lock_mem_clock_mhz=resolve_target_mem_clock_mhz(self.cfg),
+                        lock_mem_clock_mhz=mem_lock,
+                        core_offset_mhz=core_off,
+                        mem_offset_mhz=mem_off,
                     )
                     binary_path, miner_args = build_miner_command(self.cfg)
                     restarted = self.controller.start_miner(

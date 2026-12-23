@@ -13,6 +13,7 @@ import threading
 from typing import Iterator
 
 from minner.config import AppConfig
+from minner.nvml_oc import apply_nvml_clock_offsets
 from minner.platform_paths import (
     atomic_write_private,
     exclusive_file_lock,
@@ -24,6 +25,7 @@ from minner.policy import MinerMode, WatchdogState
 
 LOGGER = logging.getLogger("minner.controller")
 CommandRunner = Callable[[list[str], int], tuple[int, str, str]]
+NvmlApplier = Callable[[int, int], tuple[bool, str]]
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB log rotation on Windows
 
 
@@ -52,6 +54,7 @@ class HostController:
         state_file: Path,
         runner: CommandRunner | None = None,
         log_file: Path | None = None,
+        nvml_applier: NvmlApplier | None = None,
     ) -> None:
         self.miner_service = miner_service
         self.state_file = state_file
@@ -59,6 +62,27 @@ class HostController:
         self._lock_file = state_file.with_suffix(state_file.suffix + ".lock")
         self._thread_lock = threading.Lock()
         self._runner = runner or default_command_runner
+        self._nvml_applier: NvmlApplier | None = nvml_applier
+        self._use_real_nvml = nvml_applier is None and runner is None
+
+    def _apply_oc_offsets(self, core_offset_mhz: int, mem_offset_mhz: int) -> bool:
+        if self._nvml_applier is not None:
+            ok, msg = self._nvml_applier(core_offset_mhz, mem_offset_mhz)
+        elif self._use_real_nvml:
+            ok, msg = apply_nvml_clock_offsets(core_offset_mhz, mem_offset_mhz)
+        else:
+            return True
+        if not ok:
+            if core_offset_mhz != 0 or mem_offset_mhz != 0:
+                LOGGER.warning(
+                    "NVML OC offset (%+d/%+d MHz) failed: %s",
+                    core_offset_mhz,
+                    mem_offset_mhz,
+                    msg,
+                )
+            else:
+                LOGGER.debug("NVML OC reset skipped/failed: %s", msg)
+        return ok
 
     def _run(
         self,
@@ -102,6 +126,8 @@ class HostController:
         min_clock_mhz: int,
         lock_clock_mhz: int,
         lock_mem_clock_mhz: int | None = None,
+        core_offset_mhz: int = 0,
+        mem_offset_mhz: int = 0,
     ) -> bool:
         self._run(["nvidia-modprobe", "-u", "-c=0"], log_failure=False)
         rc1, _, _ = self._run(["nvidia-smi", "-pm", "1"])
@@ -109,12 +135,16 @@ class HostController:
         rc3, _, _ = self._run(["nvidia-smi", "-lgc", f"{min_clock_mhz},{lock_clock_mhz}"])
         if lock_mem_clock_mhz is not None and lock_mem_clock_mhz > 0:
             self._run(["nvidia-smi", "-lmc", f"{lock_mem_clock_mhz},{lock_mem_clock_mhz}"])
+            eff_mem_offset = 0
         else:
             self._run(["nvidia-smi", "-rmc"], log_failure=False)
+            eff_mem_offset = mem_offset_mhz
+        self._apply_oc_offsets(core_offset_mhz, eff_mem_offset)
         return rc1 == 0 and rc2 == 0 and rc3 == 0
 
     def reset_gpu_clocks(self, default_power_limit_w: int = 180) -> None:
         smi = resolve_nvidia_smi()
+        self._apply_oc_offsets(0, 0)
         self._run([smi, "-rgc"])
         self._run([smi, "-rmc"], log_failure=False)
         self._run([smi, "-pl", str(default_power_limit_w)])
@@ -192,12 +222,14 @@ class WindowsHostController(HostController):
         state_file: Path,
         log_file: Path,
         runner: CommandRunner | None = None,
+        nvml_applier: NvmlApplier | None = None,
     ) -> None:
         super().__init__(
             miner_service=miner_service,
             state_file=state_file,
             runner=runner,
             log_file=log_file,
+            nvml_applier=nvml_applier,
         )
         self._pid_file = state_file.parent / "miner.pid"
 
@@ -207,14 +239,19 @@ class WindowsHostController(HostController):
         min_clock_mhz: int,
         lock_clock_mhz: int,
         lock_mem_clock_mhz: int | None = None,
+        core_offset_mhz: int = 0,
+        mem_offset_mhz: int = 0,
     ) -> bool:
         smi = resolve_nvidia_smi()
         rc1, _, _ = self._run([smi, "-pl", str(power_limit_w)])
         rc2, _, _ = self._run([smi, "-lgc", f"{min_clock_mhz},{lock_clock_mhz}"])
         if lock_mem_clock_mhz is not None and lock_mem_clock_mhz > 0:
             self._run([smi, "-lmc", f"{lock_mem_clock_mhz},{lock_mem_clock_mhz}"])
+            eff_mem_offset = 0
         else:
             self._run([smi, "-rmc"], log_failure=False)
+            eff_mem_offset = mem_offset_mhz
+        self._apply_oc_offsets(core_offset_mhz, eff_mem_offset)
         return rc1 == 0 and rc2 == 0
 
     def _read_pid_file(self) -> int | None:

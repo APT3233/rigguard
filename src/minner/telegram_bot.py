@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hmac
 import html
 import json
 import logging
@@ -23,6 +24,7 @@ from minner.cli import (
     cmd_resume,
     cmd_set_auto_switch,
     cmd_set_clock,
+    cmd_set_oc_offset,
     cmd_switch,
     cmd_unlock,
 )
@@ -42,6 +44,11 @@ from minner.gpu_tiers import (
     resolve_tier_for_clock,
     short_gpu_name,
 )
+from minner.nvml_oc import (
+    get_oc_presets_for_gpu,
+    read_nvml_clock_offsets,
+    resolve_target_oc_offsets,
+)
 from minner.platform_paths import is_windows
 from minner.policy import AlertEvent, MinerMode
 from minner.telemetry import (
@@ -55,6 +62,11 @@ from minner.telemetry import (
 
 LOGGER = logging.getLogger("minner.telegram_bot")
 
+OC_MAX_PIN_FAILS = 5
+OC_LOCKOUT_SECONDS = 300.0
+OC_UNLOCK_TTL_SECONDS = 300.0
+OC_PIN_MAX_LEN = 16
+
 BOT_COMMANDS = [
     {"command": "start", "description": "🏠 Mở bảng điều khiển & bàn phím nhanh"},
     {"command": "menu", "description": "🎛️ Bảng điều khiển chính"},
@@ -63,6 +75,7 @@ BOT_COMMANDS = [
     {"command": "top", "description": "🏆 Top 5 Coin đào lời nhất & Đổi nhanh"},
     {"command": "switch", "description": "🪙 Chọn Coin / Pool đào"},
     {"command": "clock", "description": "⚡ Chọn mức Watt & xung GPU"},
+    {"command": "oc", "description": "🔥 Ép xung NVML Core/Mem (có mật khẩu)"},
     {"command": "pause", "description": "⏸️ Tạm dừng / Hẹn giờ dừng"},
     {"command": "resume", "description": "▶️ Tiếp tục đào"},
     {"command": "unlock", "description": "🛡️ An toàn & Mở khóa cầu dao nhiệt"},
@@ -90,6 +103,8 @@ REPLY_BUTTON_ROUTES: dict[str, str] = {
     "🪙 đổi coin / pool": "/switch",
     "⚡ chỉnh watt": "/clock",
     "⚡ chỉnh watt / xung": "/clock",
+    "🔥 ép xung oc": "/oc",
+    "🔥 ép xung": "/oc",
     "⏸️ tạm dừng": "/pause",
     "▶️ tiếp tục": "/resume",
 }
@@ -274,6 +289,14 @@ def format_telegram_status_html(
             f"• Mức chạy: {tier.icon} <b>{_esc(tier.label)}</b> · "
             f"<i>khóa {cfg.gpu.lock_core_clock_mhz} MHz / PL {cfg.gpu.power_limit_w}W</i>{mem_tag}"
         )
+    if cfg.gpu.oc_offset_enabled:
+        oc_core, oc_mem = resolve_target_oc_offsets(
+            cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
+        )
+        oc_note = " <i>(tạm về 0 do hạ nhiệt)</i>" if state.thermal_step_offset < 0 else ""
+        lines.append(
+            f"• Ép xung NVML: 🔥 <b>BẬT</b> · Core <code>{oc_core:+d} MHz</code> / Mem <code>{oc_mem:+d} MHz</code>{oc_note}"
+        )
     if gpu is not None:
         g_icon = _temp_badge(gpu.temp_c, cfg.thermal.gpu_stop_c, warn_margin_c=5.0)
         tot_gb = gpu.total_vram_mib / 1024.0
@@ -381,6 +404,11 @@ def _home_menu_reply(
         f"<i>(ngắt GPU ≥ {cfg.thermal.gpu_stop_c:.0f}°C)</i>"
     )
     lines.append(f"• Coin: <b>{_esc(coin_lbl)}</b> · Hashrate: <b>{_esc(snap['hashrate'] or 'N/A')}</b>")
+    if cfg.gpu.oc_offset_enabled:
+        oc_core, oc_mem = resolve_target_oc_offsets(
+            cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
+        )
+        lines.append(f"• OC NVML: 🔥 <code>{oc_core:+d} / {oc_mem:+d} MHz</code>")
     if gpu is not None:
         g_icon = _temp_badge(gpu.temp_c, cfg.thermal.gpu_stop_c, warn_margin_c=5.0)
         lines.append(
@@ -409,13 +437,14 @@ def _home_menu_reply(
             ],
             [
                 {"text": "⚡ Chỉnh Watt / Xung", "callback_data": "menu:clock"},
+                {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
+            ],
+            [
                 {"text": "⏸️ Tạm dừng / Hẹn giờ", "callback_data": "menu:pause"},
-            ],
-            [
                 {"text": "▶️ Tiếp tục đào", "callback_data": "act:resume"},
-                {"text": "🛡️ An toàn & Mở khóa", "callback_data": "menu:safety"},
             ],
             [
+                {"text": "🛡️ An toàn & Mở khóa", "callback_data": "menu:safety"},
                 {"text": "🔄 Làm mới", "callback_data": "menu:home"},
             ],
         ]
@@ -726,10 +755,143 @@ def _clock_menu_reply(
     rows.append(
         [
             {"text": "🔄 Đo lại Watt thực tế", "callback_data": "menu:clock"},
+            {"text": "🔥 Ép xung OC", "callback_data": "menu:oc"},
+        ]
+    )
+    rows.append([{"text": "⬅️ Menu chính", "callback_data": "menu:home"}])
+    return BotReply(text="\n".join(lines), reply_markup={"inline_keyboard": rows}, toast=toast)
+
+
+def _oc_menu_reply(
+    cfg: AppConfig,
+    controller: HostController,
+    *,
+    unlocked: bool,
+    notice: str | None = None,
+    toast: str = "",
+) -> BotReply:
+    snap = _read_snapshot(cfg, controller)
+    hw = snap["hw"]
+    gpu = snap["gpu"]
+    state = snap["state"]
+    prof = snap["profile"]
+    gpu_name = short_gpu_name(hw)
+    presets = get_oc_presets_for_gpu(hw)
+    live_oc = read_nvml_clock_offsets()
+    mem_lock = resolve_target_mem_clock_mhz(cfg, prof)
+    eff_core, eff_mem = resolve_target_oc_offsets(
+        cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
+    )
+
+    lines: list[str] = []
+    if notice:
+        lines.append(notice)
+        lines.append("")
+    oc_badge = "🔥 <b>ĐANG BẬT</b>" if cfg.gpu.oc_offset_enabled else "⚪ <b>ĐANG TẮT</b>"
+    lines.append(f"🔥 <b>ÉP XUNG NVML CORE / MEMORY — {_esc(gpu_name)}</b>")
+    lines.append(f"• Trạng thái: {oc_badge}")
+    lines.append(
+        f"• Cấu hình: Core <code>{cfg.gpu.core_clock_offset_mhz:+d} MHz</code> · "
+        f"Mem <code>{cfg.gpu.mem_clock_offset_mhz:+d} MHz</code>"
+    )
+    if live_oc is not None:
+        lines.append(
+            f"• NVML thực tế: Core <code>{live_oc.core_offset_mhz:+d} MHz</code> · "
+            f"Mem <code>{live_oc.mem_offset_mhz:+d} MHz</code>"
+        )
+    if cfg.gpu.oc_offset_enabled and (eff_core != cfg.gpu.core_clock_offset_mhz or eff_mem != cfg.gpu.mem_clock_offset_mhz):
+        lines.append(
+            f"• Áp dụng thực: Core <code>{eff_core:+d} MHz</code> · Mem <code>{eff_mem:+d} MHz</code> "
+            "<i>(tự điều chỉnh theo nhiệt/VRAM lock)</i>"
+        )
+    if gpu is not None:
+        lines.append(
+            f"• Đo thực: <b>{gpu.temp_c:.0f}°C</b> · <b>{gpu.power_w:.1f}W</b> · "
+            f"Hashrate: <b>{_esc(snap['hashrate'] or 'N/A')}</b>"
+        )
+    lines.append(
+        "\n<i>An toàn: Pause, nhường VRAM, hạ nhiệt hoặc LOCKED_THERMAL sẽ tự trả offset về 0/0 MHz. "
+        "Tắt OC không cần mật khẩu; bật OC cần nhập PIN.</i>"
+    )
+
+    rows: list[list[dict[str, str]]] = []
+    if cfg.gpu.oc_offset_enabled:
+        rows.append([{"text": "🛑 Tắt OC ngay (trả 0 / 0 MHz)", "callback_data": "act:oc_off"}])
+
+    if unlocked:
+        for p in presets:
+            active_mark = (
+                "✅ "
+                if cfg.gpu.oc_offset_enabled
+                and cfg.gpu.core_clock_offset_mhz == p.core_offset_mhz
+                and cfg.gpu.mem_clock_offset_mhz == p.mem_offset_mhz
+                else ""
+            )
+            rows.append(
+                [
+                    {
+                        "text": f"{active_mark}{p.icon} {p.label}",
+                        "callback_data": f"ocset:{p.core_offset_mhz}:{p.mem_offset_mhz}",
+                    }
+                ]
+            )
+        rows.append([{"text": "🔒 Khóa lại phiên OC", "callback_data": "act:oc_lock"}])
+    else:
+        btn_txt = "🔐 Nhập PIN để đổi mức OC" if cfg.gpu.oc_offset_enabled else "🔐 Nhập PIN để Bật OC"
+        rows.append([{"text": btn_txt, "callback_data": "menu:oc_pin"}])
+
+    rows.append(
+        [
+            {"text": "🔄 Làm mới", "callback_data": "menu:oc"},
             {"text": "⬅️ Menu chính", "callback_data": "menu:home"},
         ]
     )
     return BotReply(text="\n".join(lines), reply_markup={"inline_keyboard": rows}, toast=toast)
+
+
+def _oc_pin_pad_reply(
+    buffer_len: int,
+    notice: str | None = None,
+    toast: str = "",
+) -> BotReply:
+    masked = " ".join(["•"] * buffer_len) if buffer_len > 0 else "<i>(chưa nhập)</i>"
+    lines: list[str] = []
+    if notice:
+        lines.append(notice)
+        lines.append("")
+    lines.append("🔐 <b>NHẬP MẬT KHẨU MỞ KHÓA ÉP XUNG OC</b>")
+    lines.append(f"• Mã PIN: <code>{masked}</code>" if buffer_len > 0 else f"• Mã PIN: {masked}")
+    lines.append("\n<i>Bấm các phím số bên dưới (không lộ mật khẩu trong lịch sử chat):</i>")
+
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "1", "callback_data": "ocpin:1"},
+                {"text": "2", "callback_data": "ocpin:2"},
+                {"text": "3", "callback_data": "ocpin:3"},
+            ],
+            [
+                {"text": "4", "callback_data": "ocpin:4"},
+                {"text": "5", "callback_data": "ocpin:5"},
+                {"text": "6", "callback_data": "ocpin:6"},
+            ],
+            [
+                {"text": "7", "callback_data": "ocpin:7"},
+                {"text": "8", "callback_data": "ocpin:8"},
+                {"text": "9", "callback_data": "ocpin:9"},
+            ],
+            [
+                {"text": "⌫ Xóa", "callback_data": "ocpin:del"},
+                {"text": "0", "callback_data": "ocpin:0"},
+                {"text": "🧹 Nhập lại", "callback_data": "ocpin:clr"},
+            ],
+            [
+                {"text": "✅ Xác nhận", "callback_data": "ocpin:ok"},
+                {"text": "❌ Hủy", "callback_data": "menu:oc"},
+            ],
+        ]
+    }
+    return BotReply(text="\n".join(lines), reply_markup=markup, toast=toast)
 
 
 def _pause_menu_reply(
@@ -882,6 +1044,44 @@ class TelegramBotHandler:
         self.secrets_path = secrets_path
         self.miner_env_path = miner_env_path
         self.controller = controller
+        self._oc_pin_buffer: str = ""
+        self._oc_fail_count: int = 0
+        self._oc_lockout_until: float = 0.0
+        self._oc_unlocked_until: float = 0.0
+
+    def _is_oc_unlocked(self, now: float) -> bool:
+        return now < self._oc_unlocked_until
+
+    def _verify_oc_pass(self, cfg: AppConfig, entered: str, now: float) -> tuple[bool, str]:
+        expected = cfg.secrets.oc_unlock_pass.strip()
+        if not expected:
+            return (
+                False,
+                "Chưa cấu hình <code>OC_UNLOCK_PASS</code> trong <code>secrets.env</code>. "
+                "Hãy thêm <code>OC_UNLOCK_PASS=...</code> rồi thử lại.",
+            )
+        if now < self._oc_lockout_until:
+            rem = max(1, int(self._oc_lockout_until - now))
+            mins, secs = divmod(rem, 60)
+            return (
+                False,
+                f"Đã bị khóa nhập mật khẩu OC do sai quá {OC_MAX_PIN_FAILS} lần "
+                f"(thử lại sau <code>{mins}m {secs:02d}s</code>).",
+            )
+        if hmac.compare_digest(entered.strip(), expected):
+            self._oc_fail_count = 0
+            self._oc_unlocked_until = now + OC_UNLOCK_TTL_SECONDS
+            return True, ""
+        self._oc_fail_count += 1
+        if self._oc_fail_count >= OC_MAX_PIN_FAILS:
+            self._oc_fail_count = 0
+            self._oc_lockout_until = now + OC_LOCKOUT_SECONDS
+            return (
+                False,
+                f"Sai mật khẩu {OC_MAX_PIN_FAILS} lần liên tiếp — đã tạm khóa mở OC trong 5 phút.",
+            )
+        left = OC_MAX_PIN_FAILS - self._oc_fail_count
+        return False, f"Sai mật khẩu OC (còn <code>{left}</code> lần thử trước khi khóa 5 phút)."
 
     def _run_to_result(self, fn: Callable[[list[str]], int]) -> tuple[int, str]:
         lines: list[str] = []
@@ -941,6 +1141,7 @@ class TelegramBotHandler:
                     "• /top — Xem Top 5 coin đào lời nhất &amp; bấm đổi ngay\n"
                     "• /switch — Chọn Coin / Pool đào\n"
                     "• /clock — Chọn mức Watt &amp; xung GPU\n"
+                    "• /oc — Bật/tắt ép xung NVML Core/Mem (cần PIN khi bật; tắt 1 chạm)\n"
                     "• /pause — Tạm dừng / hẹn giờ dừng (VD: <code>/pause 2h</code>)\n"
                     "• /resume — Tiếp tục đào\n"
                     "• /unlock — Xem ngưỡng an toàn &amp; mở khóa nhiệt"
@@ -1069,6 +1270,78 @@ class TelegramBotHandler:
                 notice=f"⚡ <b>OK — Đã đặt xung GPU: <code>{mhz} MHz</code></b>.",
             )
 
+        if cmd_token == "/oc":
+            if not args:
+                return _oc_menu_reply(cfg, self.controller, unlocked=self._is_oc_unlocked(now))
+            sub_cmd = args[0].lower()
+            if sub_cmd == "off":
+                self._oc_pin_buffer = ""
+                rc, msg = cmd_set_oc_offset(
+                    self.config_path, self.secrets_path, self.controller, enabled=False, now_ts=now
+                )
+                new_cfg = load_config(self.config_path, self.secrets_path)
+                notice = (
+                    "🛑 <b>OK — Đã tắt ép xung NVML (trả 0 / 0 MHz).</b>"
+                    if rc == 0
+                    else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+                )
+                return _oc_menu_reply(
+                    new_cfg, self.controller, unlocked=self._is_oc_unlocked(now), notice=notice
+                )
+            if sub_cmd == "on":
+                if len(args) < 2:
+                    return _oc_menu_reply(
+                        cfg,
+                        self.controller,
+                        unlocked=self._is_oc_unlocked(now),
+                        notice="🔐 Hãy bấm nút <b>Nhập PIN để Bật OC</b> hoặc gõ <code>/oc on &lt;pass&gt; [core] [mem]</code>.",
+                    )
+                ok_pass, err_html = self._verify_oc_pass(cfg, args[1], now)
+                if not ok_pass:
+                    return _oc_menu_reply(
+                        cfg, self.controller, unlocked=False, notice=f"⛔ {err_html}"
+                    )
+                hw = read_gpu_hardware_info()
+                default_preset = get_oc_presets_for_gpu(hw)[0]
+                target_core = cfg.gpu.core_clock_offset_mhz
+                target_mem = cfg.gpu.mem_clock_offset_mhz
+                if len(args) >= 4:
+                    try:
+                        target_core = int(args[2])
+                        target_mem = int(args[3])
+                    except ValueError:
+                        return _oc_menu_reply(
+                            cfg,
+                            self.controller,
+                            unlocked=True,
+                            notice="❌ <b>ERROR:</b> Cú pháp đúng: <code>/oc on &lt;pass&gt; 200 1000</code>",
+                        )
+                elif target_core == 0 and target_mem == 0:
+                    target_core = default_preset.core_offset_mhz
+                    target_mem = default_preset.mem_offset_mhz
+                rc, msg = cmd_set_oc_offset(
+                    self.config_path,
+                    self.secrets_path,
+                    self.controller,
+                    enabled=True,
+                    core_offset_mhz=target_core,
+                    mem_offset_mhz=target_mem,
+                    now_ts=now,
+                )
+                new_cfg = load_config(self.config_path, self.secrets_path)
+                notice = (
+                    f"🔥 <b>OK — Đã bật OC NVML: Core <code>{target_core:+d} MHz</code> / Mem <code>{target_mem:+d} MHz</code></b>."
+                    if rc == 0
+                    else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+                )
+                return _oc_menu_reply(new_cfg, self.controller, unlocked=True, notice=notice)
+            return _oc_menu_reply(
+                cfg,
+                self.controller,
+                unlocked=self._is_oc_unlocked(now),
+                notice="ℹ️ Dùng <code>/oc</code>, <code>/oc off</code> hoặc bấm nút bên dưới.",
+            )
+
         return _home_menu_reply(
             cfg,
             self.controller,
@@ -1089,7 +1362,187 @@ class TelegramBotHandler:
         cb = data.strip()
 
         if cb == "menu:home":
+            self._oc_pin_buffer = ""
             return _home_menu_reply(cfg, self.controller, toast="Đã cập nhật bảng điều khiển")
+
+        if cb == "menu:oc":
+            self._oc_pin_buffer = ""
+            return _oc_menu_reply(
+                cfg, self.controller, unlocked=self._is_oc_unlocked(now), toast="Ép xung NVML Core/Mem"
+            )
+
+        if cb == "menu:oc_pin":
+            self._oc_pin_buffer = ""
+            if not cfg.secrets.oc_unlock_pass.strip():
+                return _oc_menu_reply(
+                    cfg,
+                    self.controller,
+                    unlocked=False,
+                    notice=(
+                        "⛔ Chưa cấu hình <code>OC_UNLOCK_PASS</code> trong <code>secrets.env</code>. "
+                        "Hãy thêm <code>OC_UNLOCK_PASS=...</code> để bật tính năng ép xung."
+                    ),
+                    toast="Chưa cấu hình OC_UNLOCK_PASS",
+                )
+            if now < self._oc_lockout_until:
+                rem = max(1, int(self._oc_lockout_until - now))
+                mins, secs = divmod(rem, 60)
+                return _oc_menu_reply(
+                    cfg,
+                    self.controller,
+                    unlocked=False,
+                    notice=f"⛔ Đang khóa nhập PIN OC ({mins}m {secs:02d}s còn lại).",
+                    toast="Đang khóa nhập PIN",
+                )
+            return _oc_pin_pad_reply(0, toast="Nhập PIN mở khóa OC")
+
+        if cb == "act:oc_off":
+            self._oc_pin_buffer = ""
+            rc, msg = cmd_set_oc_offset(
+                self.config_path, self.secrets_path, self.controller, enabled=False, now_ts=now
+            )
+            new_cfg = load_config(self.config_path, self.secrets_path)
+            notice = (
+                "🛑 <b>OK — Đã tắt ép xung NVML (trả 0 / 0 MHz ngay lập tức).</b>"
+                if rc == 0
+                else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+            )
+            return _oc_menu_reply(
+                new_cfg,
+                self.controller,
+                unlocked=self._is_oc_unlocked(now),
+                notice=notice,
+                toast="Đã tắt OC (0/0 MHz)" if rc == 0 else "Lỗi tắt OC",
+            )
+
+        if cb == "act:oc_lock":
+            self._oc_pin_buffer = ""
+            self._oc_unlocked_until = 0.0
+            return _oc_menu_reply(
+                cfg,
+                self.controller,
+                unlocked=False,
+                notice="🔒 <b>Đã khóa lại phiên chỉnh OC.</b>",
+                toast="Đã khóa phiên OC",
+            )
+
+        if cb.startswith("ocpin:"):
+            key = cb.split(":", 1)[1]
+            if not cfg.secrets.oc_unlock_pass.strip():
+                self._oc_pin_buffer = ""
+                return _oc_menu_reply(
+                    cfg,
+                    self.controller,
+                    unlocked=False,
+                    notice="⛔ Chưa cấu hình <code>OC_UNLOCK_PASS</code> trong <code>secrets.env</code>.",
+                    toast="Chưa cấu hình OC_UNLOCK_PASS",
+                )
+            if now < self._oc_lockout_until:
+                self._oc_pin_buffer = ""
+                rem = max(1, int(self._oc_lockout_until - now))
+                mins, secs = divmod(rem, 60)
+                return _oc_menu_reply(
+                    cfg,
+                    self.controller,
+                    unlocked=False,
+                    notice=f"⛔ Đang khóa nhập PIN OC ({mins}m {secs:02d}s còn lại).",
+                    toast="Đang khóa nhập PIN",
+                )
+            if key == "del":
+                self._oc_pin_buffer = self._oc_pin_buffer[:-1]
+                return _oc_pin_pad_reply(len(self._oc_pin_buffer))
+            if key == "clr":
+                self._oc_pin_buffer = ""
+                return _oc_pin_pad_reply(0, toast="Đã xóa PIN đang nhập")
+            if key in "0123456789" and len(key) == 1:
+                if len(self._oc_pin_buffer) < OC_PIN_MAX_LEN:
+                    self._oc_pin_buffer += key
+                return _oc_pin_pad_reply(len(self._oc_pin_buffer))
+            if key == "ok":
+                entered = self._oc_pin_buffer
+                self._oc_pin_buffer = ""
+                ok_pass, err_html = self._verify_oc_pass(cfg, entered, now)
+                if not ok_pass:
+                    if now < self._oc_lockout_until:
+                        return _oc_menu_reply(
+                            cfg,
+                            self.controller,
+                            unlocked=False,
+                            notice=f"⛔ {err_html}",
+                            toast="Đã khóa nhập PIN 5 phút",
+                        )
+                    return _oc_pin_pad_reply(0, notice=f"❌ {err_html}", toast="Sai mật khẩu OC")
+                hw = read_gpu_hardware_info()
+                default_preset = get_oc_presets_for_gpu(hw)[0]
+                target_core = cfg.gpu.core_clock_offset_mhz
+                target_mem = cfg.gpu.mem_clock_offset_mhz
+                if target_core == 0 and target_mem == 0:
+                    target_core = default_preset.core_offset_mhz
+                    target_mem = default_preset.mem_offset_mhz
+                rc, msg = cmd_set_oc_offset(
+                    self.config_path,
+                    self.secrets_path,
+                    self.controller,
+                    enabled=True,
+                    core_offset_mhz=target_core,
+                    mem_offset_mhz=target_mem,
+                    now_ts=now,
+                )
+                new_cfg = load_config(self.config_path, self.secrets_path)
+                notice = (
+                    f"🔓🔥 <b>Mở khóa thành công — Đã bật OC NVML "
+                    f"(Core <code>{target_core:+d}</code> / Mem <code>{target_mem:+d} MHz</code>).</b>"
+                    if rc == 0
+                    else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+                )
+                return _oc_menu_reply(
+                    new_cfg,
+                    self.controller,
+                    unlocked=True,
+                    notice=notice,
+                    toast="Đã bật OC NVML" if rc == 0 else "Lỗi bật OC",
+                )
+            return _oc_pin_pad_reply(len(self._oc_pin_buffer))
+
+        if cb.startswith("ocset:"):
+            if not self._is_oc_unlocked(now):
+                return _oc_menu_reply(
+                    cfg,
+                    self.controller,
+                    unlocked=False,
+                    notice="🔐 Phiên OC đang khóa hoặc đã hết hạn 5 phút. Bấm <b>Nhập PIN</b> để mở khóa lại.",
+                    toast="Cần nhập PIN để bật/đổi OC",
+                )
+            parts = cb.split(":")
+            if len(parts) != 3:
+                return _oc_menu_reply(cfg, self.controller, unlocked=True, toast="Preset không hợp lệ")
+            try:
+                core_mhz = int(parts[1])
+                mem_mhz = int(parts[2])
+            except ValueError:
+                return _oc_menu_reply(cfg, self.controller, unlocked=True, toast="Preset không hợp lệ")
+            rc, msg = cmd_set_oc_offset(
+                self.config_path,
+                self.secrets_path,
+                self.controller,
+                enabled=True,
+                core_offset_mhz=core_mhz,
+                mem_offset_mhz=mem_mhz,
+                now_ts=now,
+            )
+            new_cfg = load_config(self.config_path, self.secrets_path)
+            notice = (
+                f"🔥 <b>OK — Đã áp dụng OC NVML: Core <code>{core_mhz:+d} MHz</code> / Mem <code>{mem_mhz:+d} MHz</code></b>."
+                if rc == 0
+                else f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>"
+            )
+            return _oc_menu_reply(
+                new_cfg,
+                self.controller,
+                unlocked=True,
+                notice=notice,
+                toast=f"OC {core_mhz:+d}/{mem_mhz:+d} MHz" if rc == 0 else "Lỗi áp dụng OC",
+            )
 
         if cb == "menu:coins":
             return _coins_menu_reply(cfg, toast="Chọn Coin / Pool")

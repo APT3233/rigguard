@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import tomllib
 
+from minner.nvml_oc import validate_oc_offsets
 from minner.platform_paths import default_paths_for_platform
 
 
@@ -50,6 +51,9 @@ class GpuConfig:
     min_power_limit_w: int = VBIOS_MIN_POWER_LIMIT_W
     max_power_limit_w: int = VBIOS_MAX_POWER_LIMIT_W
     low_mem_clock_mhz: int = DEFAULT_LOW_MEM_CLOCK_MHZ
+    oc_offset_enabled: bool = False
+    core_clock_offset_mhz: int = 0
+    mem_clock_offset_mhz: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,6 +118,7 @@ class SecretsConfig:
     worker_name: str
     telegram_bot_token: str
     telegram_chat_id: str
+    oc_unlock_pass: str = ""
 
 
 @dataclass(frozen=True)
@@ -210,6 +215,7 @@ def load_config(config_path: Path, secrets_path: Path) -> AppConfig:
         worker_name=env.get("WORKER_NAME", "gpu-worker").strip(),
         telegram_bot_token=env.get("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=env.get("TELEGRAM_CHAT_ID", "").strip(),
+        oc_unlock_pass=env.get("OC_UNLOCK_PASS", "").strip(),
     )
 
     return AppConfig(
@@ -236,6 +242,9 @@ def load_config(config_path: Path, secrets_path: Path) -> AppConfig:
             vram_resume_threshold_mib=int(gpu_raw["vram_resume_threshold_mib"]),
             vram_resume_hold_seconds=int(gpu_raw["vram_resume_hold_seconds"]),
             low_mem_clock_mhz=int(gpu_raw.get("low_mem_clock_mhz", DEFAULT_LOW_MEM_CLOCK_MHZ)),
+            oc_offset_enabled=bool(gpu_raw.get("oc_offset_enabled", False)),
+            core_clock_offset_mhz=int(gpu_raw.get("core_clock_offset_mhz", 0)),
+            mem_clock_offset_mhz=int(gpu_raw.get("mem_clock_offset_mhz", 0)),
         ),
         thermal=ThermalConfig(
             gpu_stop_c=float(thermal_raw["gpu_stop_c"]),
@@ -348,6 +357,8 @@ def validate_live_config(cfg: AppConfig) -> list[str]:
 
     if cfg.gpu.low_mem_clock_mhz != 0 and not (400 <= cfg.gpu.low_mem_clock_mhz <= 3000):
         errors.append("gpu.low_mem_clock_mhz must be 0 (disabled) or within [400, 3000] MHz")
+
+    errors.extend(validate_oc_offsets(cfg.gpu.core_clock_offset_mhz, cfg.gpu.mem_clock_offset_mhz))
 
     if cfg.gpu.vram_resume_threshold_mib >= cfg.gpu.vram_pause_threshold_mib:
         errors.append(

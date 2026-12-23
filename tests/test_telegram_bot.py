@@ -536,6 +536,116 @@ class TestTelegramBot(unittest.TestCase):
                 self.assertTrue(load_config(cfg_path, secrets_path).profitability.auto_switch_enabled)
                 self.assertIn("BẬT", r_tog.text)
 
+    def test_telegram_oc_card_pin_keypad_lockout_presets_and_passwordless_off(self) -> None:
+        from minner.nvml_oc import NvmlClockOffsets
+        from minner.telemetry import GpuHardwareInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, secrets_path, miner_env_path, _, _, _ = self._make_env(tmp, active=True)
+            oc_calls: list[tuple[int, int]] = []
+            ctrl = HostController(
+                "gpu-miner.service",
+                Path(tmp) / "state.json",
+                runner=lambda cmd, t=10: (0, "", ""),
+                nvml_applier=lambda c, m: (oc_calls.append((c, m)) or (True, "ok")),
+            )
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+            handler = TelegramBotHandler(cfg_path, secrets_path, miner_env_path, ctrl)
+
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            gpu = GpuMetrics(71.0, 138.0, 2692, 15200, 16311, 13800, 1400)
+            nvme = NvmeTemps(47.0, 76.0, "/sys/class/hwmon/hwmon1")
+            live_oc = NvmlClockOffsets(0, 0, -1000, 1000, -2000, 6000)
+
+            with (
+                patch("minner.telegram_bot.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.telegram_bot.read_gpu_metrics", return_value=gpu),
+                patch("minner.telegram_bot.read_nvme_temps", return_value=nvme),
+                patch("minner.telegram_bot.read_recent_hashrate", return_value="91.0 TH/s"),
+                patch("minner.telegram_bot.read_nvml_clock_offsets", return_value=live_oc),
+                patch("minner.cli.read_gpu_hardware_info", return_value=hw_5060),
+            ):
+                # 1. Home menu exposes OC card button
+                r_home = handler.handle_message(chat_id="777888", text="/menu", now_ts=1000.0)
+                assert r_home is not None
+                home_cbs = {
+                    btn["callback_data"]
+                    for row in (r_home.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertIn("menu:oc", home_cbs)
+
+                # 2. Fail-closed when OC_UNLOCK_PASS is not set in secrets.env
+                r_nopin = handler.handle_callback(chat_id="777888", data="menu:oc_pin", now_ts=1001.0)
+                assert r_nopin is not None
+                self.assertIn("OC_UNLOCK_PASS", r_nopin.text)
+                self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+
+                # Configure passcode in secrets.env (test fixture passcode, never hardcoded in prod)
+                secrets_path.write_text(
+                    secrets_path.read_text(encoding="utf-8") + "OC_UNLOCK_PASS=123456\n",
+                    encoding="utf-8",
+                )
+
+                # 3. Direct preset attempt while locked is rejected
+                r_locked = handler.handle_callback(chat_id="777888", data="ocset:200:1000", now_ts=1002.0)
+                assert r_locked is not None
+                self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+
+                # 4. 5 wrong PIN attempts trigger 5-minute lockout
+                for attempt in range(5):
+                    handler.handle_callback(chat_id="777888", data="ocpin:9", now_ts=1010.0 + attempt)
+                    r_bad = handler.handle_callback(chat_id="777888", data="ocpin:ok", now_ts=1010.5 + attempt)
+                    assert r_bad is not None
+                self.assertIn("khóa", r_bad.text.lower())
+
+                # Even correct PIN via /oc on is rejected during 5m lockout
+                r_blocked = handler.handle_message(chat_id="777888", text="/oc on 123456", now_ts=1100.0)
+                assert r_blocked is not None
+                self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+
+                # 5. After lockout expires (+300s), enter correct PIN via inline keypad (masked, never plaintext)
+                r_pad = handler.handle_callback(chat_id="777888", data="menu:oc_pin", now_ts=1400.0)
+                assert r_pad is not None
+                for d in "123456":
+                    r_digit = handler.handle_callback(chat_id="777888", data=f"ocpin:{d}", now_ts=1401.0)
+                    assert r_digit is not None
+                    self.assertNotIn("123456", r_digit.text)
+                    self.assertIn("•", r_digit.text)
+                r_ok = handler.handle_callback(chat_id="777888", data="ocpin:ok", now_ts=1402.0)
+                assert r_ok is not None
+                cfg_after_pin = load_config(cfg_path, secrets_path)
+                self.assertTrue(cfg_after_pin.gpu.oc_offset_enabled)
+                self.assertEqual((cfg_after_pin.gpu.core_clock_offset_mhz, cfg_after_pin.gpu.mem_clock_offset_mhz), (150, 500))
+                self.assertEqual(oc_calls[-1], (150, 500))
+
+                # 6. While unlocked, switch to Balanced preset (+200 / +1000) in 1 tap
+                r_pre = handler.handle_callback(chat_id="777888", data="ocset:200:1000", now_ts=1410.0)
+                assert r_pre is not None
+                cfg_bal = load_config(cfg_path, secrets_path)
+                self.assertEqual((cfg_bal.gpu.core_clock_offset_mhz, cfg_bal.gpu.mem_clock_offset_mhz), (200, 1000))
+                self.assertEqual(oc_calls[-1], (200, 1000))
+
+                # 7. Turn OFF in 1 tap even AFTER session TTL expires (no password needed for safety!)
+                r_off = handler.handle_callback(chat_id="777888", data="act:oc_off", now_ts=2000.0)
+                assert r_off is not None
+                self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+                self.assertEqual(oc_calls[-1], (0, 0))
+
+                # 8. Slash command /oc on <pass> 225 1500 works cleanly
+                r_cmd = handler.handle_message(chat_id="777888", text="/oc on 123456 225 1500", now_ts=2010.0)
+                assert r_cmd is not None
+                cfg_hi = load_config(cfg_path, secrets_path)
+                self.assertTrue(cfg_hi.gpu.oc_offset_enabled)
+                self.assertEqual((cfg_hi.gpu.core_clock_offset_mhz, cfg_hi.gpu.mem_clock_offset_mhz), (225, 1500))
+                self.assertEqual(oc_calls[-1], (225, 1500))
+
+                # 9. Slash command /oc off turns off with no password
+                r_cmd_off = handler.handle_message(chat_id="777888", text="/oc off", now_ts=2020.0)
+                assert r_cmd_off is not None
+                self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+                self.assertEqual(oc_calls[-1], (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

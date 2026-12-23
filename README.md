@@ -24,7 +24,8 @@
 - **Dynamic Thermal Step-Down / Step-Up & Circuit Breaker** — Soft-throttles down one clock tier live (zero downtime) when approaching `gpu_stop_c - 2°C`, steps back up after 10 minutes of cool stability, monitors GPU + NVMe temperatures, auto-restarts stalled zero-hashrate miners (bounded to 3x/hour), and locks hard (`LOCKED_THERMAL`) after `>= 3` thermal trips/hour.
 - **Net-Profit Auto-Switcher & EMA Benchmarks** — Tracks real measured per-profile hashrate & wattage EMAs (`benchmarks.json`), ranks Top 5 coins by **net daily profit** (subtracting pool fees, miner dev fees, and configurable electricity cost), and supports optional hysteresis-guarded auto-profit-switching (`>= 12%` gain across 2 consecutive checks + 60m minimum dwell).
 - **Dynamic 5-Tier GPU Power Calibration** — Automatically detects your NVIDIA GPU via `nvidia-smi` with calibrated profiles for **RTX 5060 Ti 16GB**, **RTX 3060 12GB**, and auto-scaled tiers for other NVIDIA GPUs.
-- **100% Button-Driven Telegram Control** — Dedicated Bot Token + Chat ID per machine with persistent quick-reply keyboard, inline menus, live net-profit Top 5 coin switcher, one-tap Auto-Switch toggle, and real-time Kryptex earnings in USD / VND / BTC.
+- **Passcode-Gated NVML Core/Memory OC Offsets** — Zero-dependency Python `ctypes` NVML control (Linux `libnvidia-ml.so.1` & Windows `nvml.dll`, supporting active P0/P1/P2 P-states with VF fallback) with GPU-matched presets, an inline masked Telegram PIN keypad (`OC_UNLOCK_PASS` stored privately in `secrets.env`, 5-attempt lockout, 1-tap passwordless emergency OFF), and automatic reset to `0 / 0 MHz` on pause, VRAM yield, thermal step-down, or `LOCKED_THERMAL`.
+- **100% Button-Driven Telegram Control** — Dedicated Bot Token + Chat ID per machine with persistent quick-reply keyboard, inline menus, live net-profit Top 5 coin switcher, one-tap Auto-Switch toggle, PIN-protected OC menu, and real-time Kryptex earnings in USD / VND / BTC.
 
 > [!NOTE]
 > The repository is named **RigGuard**, while the installed Python package and CLI binary currently use the command name `minner` for backward compatibility with existing Linux/Windows deployments.
@@ -186,6 +187,7 @@ Identical commands across Linux (`sudo minner ...`) and Windows (Administrator P
 | `minner auto-switch [on\|off\|status]` | Toggle or inspect hysteresis-guarded net-profit auto-coin-switching |
 | `minner switch <profile>` | Switch active coin/pool profile, adjust VRAM lock (`810 MHz` vs default), and regenerate `miner.env` |
 | `minner clock <MHz>` | Update `lock_core_clock_mhz`, matched power limit, and thermal thresholds live |
+| `minner oc [status\|off\|on --core N --mem M]` | Inspect, disable, or enable NVML Core/Memory clock offsets live |
 | `minner pause [--duration 2h]` | Pause mining indefinitely or for a timed duration (`30m`, `2h`, `1d`) and restore default clocks |
 | `minner resume` | Clear manual pause (or bypass boot delay) and resume mining |
 | `minner unlock` | Reset the `LOCKED_THERMAL` circuit breaker after verifying cooling |
@@ -200,8 +202,8 @@ Identical commands across Linux (`sudo minner ...`) and Windows (Administrator P
 Each rig reads its own `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` from `secrets.env`. You can share the same `MINER_WALLET` across rigs to consolidate payouts while controlling each machine independently.
 
 - **Persistent Reply Keyboard:** `📊 Trạng thái`, `💰 Thu nhập`, `🏆 Top 5 Coin`, `⚡ Chỉnh Watt`, `⏸️ Tạm dừng`, `▶️ Tiếp tục`, `🎛️ Menu`
-- **Slash Commands:** `/start`, `/menu`, `/status`, `/earnings`, `/top`, `/switch`, `/clock`, `/pause`, `/resume`, `/unlock`, `/help`
-- **Inline Actions:** One-tap coin switching from the live Top 5 profitability table, 5-tier Watt/clock selector matched to the rig's GPU, timed pause presets, and thermal breaker unlock.
+- **Slash Commands:** `/start`, `/menu`, `/status`, `/earnings`, `/top`, `/switch`, `/clock`, `/oc`, `/pause`, `/resume`, `/unlock`, `/help`
+- **Inline Actions:** One-tap coin switching from the live Top 5 profitability table, 5-tier Watt/clock selector matched to the rig's GPU, masked inline PIN keypad for NVML Core/Memory OC presets (with passwordless 1-tap OC OFF), timed pause presets, and thermal breaker unlock.
 
 ---
 
@@ -228,6 +230,7 @@ rigguard/
 │   ├── earnings.py                         # Kryptex API earnings, dev fees & net-profit Top 5 calculator
 │   ├── gpu_tiers.py                        # Dynamic 5-tier GPU clock/power/thermal & step-offset helpers
 │   ├── notifier.py                         # Rate-limited Telegram alert sender
+│   ├── nvml_oc.py                          # Zero-dep ctypes NVML Core/Memory clock offsets & presets
 │   ├── platform_paths.py                   # OS paths & private atomic file writer
 │   ├── policy.py                           # Pure functional watchdog state machine & soft step-down/up
 │   ├── profit_switcher.py                  # Hysteresis-guarded net-profit auto-switcher evaluator

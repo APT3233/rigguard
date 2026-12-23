@@ -430,6 +430,82 @@ class TestCliAndSystemd(unittest.TestCase):
         self.assertIn("nvidia-smi -rmc", sh_text)
         self.assertIn("-rmc", ps_text)
 
+    def test_cmd_set_oc_offset_updates_config_applies_live_and_handles_legacy_toml(self) -> None:
+        from unittest.mock import patch
+        from minner.cli import cmd_set_oc_offset, format_status_report
+        from minner.telemetry import GpuHardwareInfo, GpuMetrics, NvmeTemps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+
+            oc_calls: list[tuple[int, int]] = []
+            ctrl = HostController(
+                "gpu-miner.service",
+                Path(tmp) / "state.json",
+                runner=FakeRunner(),
+                nvml_applier=lambda c, m: (oc_calls.append((c, m)) or (True, "ok")),
+            )
+            ctrl.save_state(WatchdogState(mode=MinerMode.MINING))
+
+            # Unsafe offset rejected without modifying config
+            rc_bad, _ = cmd_set_oc_offset(
+                cfg_path, secrets_path, ctrl, enabled=True, core_offset_mhz=999, mem_offset_mhz=500
+            )
+            self.assertNotEqual(rc_bad, 0)
+            self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+
+            # Enable OC (+200 / +1000) -> writes config 0600 and applies live immediately
+            rc_on, msg_on = cmd_set_oc_offset(
+                cfg_path, secrets_path, ctrl, enabled=True, core_offset_mhz=200, mem_offset_mhz=1000
+            )
+            self.assertEqual(rc_on, 0)
+            self.assertIn("+200", msg_on)
+            self.assertIn("+1000", msg_on)
+            cfg_on = load_config(cfg_path, secrets_path)
+            self.assertTrue(cfg_on.gpu.oc_offset_enabled)
+            self.assertEqual((cfg_on.gpu.core_clock_offset_mhz, cfg_on.gpu.mem_clock_offset_mhz), (200, 1000))
+            self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+            self.assertEqual(oc_calls[-1], (200, 1000))
+
+            # Status report displays active OC offsets
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            gpu = GpuMetrics(70.0, 138.0, 2700, 15000, 16311, 13500, 1500)
+            nvme = NvmeTemps(48.0, 76.0, "/sys/class/hwmon/hwmon1")
+            with (
+                patch("minner.cli.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.cli.read_gpu_metrics", return_value=gpu),
+                patch("minner.cli.read_nvme_temps", return_value=nvme),
+                patch("minner.cli.read_recent_hashrate", return_value="98.0 TH/s"),
+            ):
+                txt = format_status_report(cfg_on, ctrl)
+            self.assertIn("OC +200/+1000 MHz", txt)
+
+            # Disable OC -> resets live offsets back to (0, 0) immediately
+            rc_off, _ = cmd_set_oc_offset(cfg_path, secrets_path, ctrl, enabled=False)
+            self.assertEqual(rc_off, 0)
+            self.assertFalse(load_config(cfg_path, secrets_path).gpu.oc_offset_enabled)
+            self.assertEqual(oc_calls[-1], (0, 0))
+
+            # Legacy config without oc_offset_* keys under [gpu] -> inserts cleanly
+            legacy_path = Path(tmp) / "legacy.toml"
+            legacy_text = (
+                EXAMPLE_CONFIG.read_text(encoding="utf-8")
+                .replace("oc_offset_enabled = false\n", "")
+                .replace("core_clock_offset_mhz = 0\n", "")
+                .replace("mem_clock_offset_mhz = 0\n", "")
+            )
+            legacy_path.write_text(legacy_text, encoding="utf-8")
+            rc_leg, _ = cmd_set_oc_offset(
+                legacy_path, secrets_path, ctrl, enabled=True, core_offset_mhz=150, mem_offset_mhz=500
+            )
+            self.assertEqual(rc_leg, 0)
+            cfg_leg = load_config(legacy_path, secrets_path)
+            self.assertTrue(cfg_leg.gpu.oc_offset_enabled)
+            self.assertEqual((cfg_leg.gpu.core_clock_offset_mhz, cfg_leg.gpu.mem_clock_offset_mhz), (150, 500))
+
 
 if __name__ == "__main__":
     unittest.main()

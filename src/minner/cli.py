@@ -37,6 +37,7 @@ from minner.gpu_tiers import (
     short_gpu_name,
 )
 from minner.notifier import TelegramNotifier
+from minner.nvml_oc import resolve_target_oc_offsets, validate_oc_offsets
 from minner.platform_paths import atomic_write_private, default_paths_for_platform, is_windows
 from minner.policy import MinerMode, WatchdogState
 from minner.telemetry import (
@@ -63,6 +64,10 @@ NVME_S1_STOP_LINE_RE = re.compile(r"^(\s*nvme_sensor1_stop_c\s*=\s*)[0-9]+(?:\.[
 NVME_S1_RESUME_LINE_RE = re.compile(r"^(\s*nvme_sensor1_resume_c\s*=\s*)[0-9]+(?:\.[0-9]+)?", re.MULTILINE)
 AUTO_SWITCH_LINE_RE = re.compile(r"^(\s*auto_switch_enabled\s*=\s*)(?:true|false)", re.MULTILINE | re.IGNORECASE)
 PROFITABILITY_SECTION_RE = re.compile(r"^(\s*\[profitability\][^\n]*)(?:\r?\n|$)", re.MULTILINE)
+OC_ENABLED_LINE_RE = re.compile(r"^(\s*oc_offset_enabled\s*=\s*)(?:true|false)", re.MULTILINE | re.IGNORECASE)
+CORE_OFFSET_LINE_RE = re.compile(r"^(\s*core_clock_offset_mhz\s*=\s*)-?\d+", re.MULTILINE)
+MEM_OFFSET_LINE_RE = re.compile(r"^(\s*mem_clock_offset_mhz\s*=\s*)-?\d+", re.MULTILINE)
+GPU_SECTION_RE = re.compile(r"^(\s*\[gpu\][^\n]*)(?:\r?\n|$)", re.MULTILINE)
 SAFE_CLOCK_MIN_MHZ = 900
 SAFE_CLOCK_MAX_MHZ = 3000
 
@@ -375,11 +380,17 @@ def cmd_switch(
                 return 1
 
             controller.stop_miner()
+            mem_lock = resolve_target_mem_clock_mhz(new_cfg)
+            core_off, mem_off = resolve_target_oc_offsets(
+                new_cfg, thermal_step_offset=0, lock_mem_clock_mhz=mem_lock
+            )
             controller.apply_mining_tuning(
                 power_limit_w=new_cfg.gpu.power_limit_w,
                 min_clock_mhz=new_cfg.gpu.min_core_clock_mhz,
                 lock_clock_mhz=new_cfg.gpu.lock_core_clock_mhz,
-                lock_mem_clock_mhz=resolve_target_mem_clock_mhz(new_cfg),
+                lock_mem_clock_mhz=mem_lock,
+                core_offset_mhz=core_off,
+                mem_offset_mhz=mem_off,
             )
             binary_path, miner_args = build_miner_command(new_cfg)
             if controller.start_miner(binary_path=binary_path, args=miner_args):
@@ -464,11 +475,17 @@ def cmd_set_clock(
         state = controller.load_state()
         applied_live = False
         if state.mode == MinerMode.MINING:
+            mem_lock = resolve_target_mem_clock_mhz(new_cfg)
+            core_off, mem_off = resolve_target_oc_offsets(
+                new_cfg, thermal_step_offset=0, lock_mem_clock_mhz=mem_lock
+            )
             controller.apply_mining_tuning(
                 power_limit_w=new_cfg.gpu.power_limit_w,
                 min_clock_mhz=new_cfg.gpu.min_core_clock_mhz,
                 lock_clock_mhz=new_cfg.gpu.lock_core_clock_mhz,
-                lock_mem_clock_mhz=resolve_target_mem_clock_mhz(new_cfg),
+                lock_mem_clock_mhz=mem_lock,
+                core_offset_mhz=core_off,
+                mem_offset_mhz=mem_off,
             )
             applied_live = True
             controller.save_state(
@@ -544,6 +561,88 @@ def cmd_set_auto_switch(
     )
 
 
+def _upsert_gpu_setting(raw: str, pattern: re.Pattern[str], key: str, value_literal: str) -> str:
+    updated, count = pattern.subn(rf"\g<1>{value_literal}", raw, count=1)
+    if count == 1:
+        return updated
+    updated, sec_count = GPU_SECTION_RE.subn(
+        rf"\g<1>\n{key} = {value_literal}\n", raw, count=1
+    )
+    if sec_count == 1:
+        return updated
+    return raw.rstrip() + f"\n\n[gpu]\n{key} = {value_literal}\n"
+
+
+def cmd_set_oc_offset(
+    config_path: Path,
+    secrets_path: Path,
+    controller: HostController,
+    *,
+    enabled: bool,
+    core_offset_mhz: int | None = None,
+    mem_offset_mhz: int | None = None,
+    now_ts: float | None = None,
+) -> tuple[int, str]:
+    """Enable/disable and configure NVML Core/Memory clock offsets safely, applying live if mining."""
+    now = time.time() if now_ts is None else now_ts
+    with controller.state_lock():
+        cur_cfg = load_config(config_path, secrets_path)
+        target_core = cur_cfg.gpu.core_clock_offset_mhz if core_offset_mhz is None else int(core_offset_mhz)
+        target_mem = cur_cfg.gpu.mem_clock_offset_mhz if mem_offset_mhz is None else int(mem_offset_mhz)
+        errs = validate_oc_offsets(target_core, target_mem)
+        if errs:
+            return 1, "ERROR: " + "; ".join(errs)
+
+        raw = config_path.read_text(encoding="utf-8-sig")
+        val_bool = "true" if enabled else "false"
+        updated = _upsert_gpu_setting(raw, OC_ENABLED_LINE_RE, "oc_offset_enabled", val_bool)
+        updated = _upsert_gpu_setting(updated, CORE_OFFSET_LINE_RE, "core_clock_offset_mhz", str(target_core))
+        updated = _upsert_gpu_setting(updated, MEM_OFFSET_LINE_RE, "mem_clock_offset_mhz", str(target_mem))
+        try:
+            tomllib.loads(updated)
+        except tomllib.TOMLDecodeError as exc:
+            return 1, f"ERROR: Refusing to write invalid TOML to {config_path}: {exc}"
+
+        _atomic_write_0600(config_path, updated)
+        new_cfg = load_config(config_path, secrets_path)
+        state = controller.load_state()
+        applied_live = False
+        if state.mode == MinerMode.MINING:
+            hw = read_gpu_hardware_info()
+            eff_clk, eff_pl, _ = resolve_effective_tuning(new_cfg, state.thermal_step_offset, hw)
+            mem_lock = resolve_target_mem_clock_mhz(new_cfg)
+            eff_core, eff_mem = resolve_target_oc_offsets(
+                new_cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
+            )
+            controller.apply_mining_tuning(
+                power_limit_w=eff_pl,
+                min_clock_mhz=new_cfg.gpu.min_core_clock_mhz,
+                lock_clock_mhz=eff_clk,
+                lock_mem_clock_mhz=mem_lock,
+                core_offset_mhz=eff_core,
+                mem_offset_mhz=eff_mem,
+            )
+            applied_live = True
+            controller.save_state(
+                replace(
+                    state,
+                    last_reason=(
+                        f"NVML OC {'enabled' if enabled else 'disabled'} "
+                        f"(Core {eff_core:+d} MHz, Mem {eff_mem:+d} MHz)"
+                    ),
+                    updated_at=now,
+                )
+            )
+
+    suffix = " (applied live)" if applied_live else " (saved; applies on next start)"
+    if enabled:
+        return (
+            0,
+            f"OK: NVML OC ENABLED — Core {target_core:+d} MHz / Mem {target_mem:+d} MHz{suffix}.",
+        )
+    return 0, f"OK: NVML OC DISABLED — offsets reset to +0 / +0 MHz{suffix}."
+
+
 def format_status_report(cfg: AppConfig, controller: HostController) -> str:
     state = controller.load_state()
     miner_active = controller.is_miner_running()
@@ -612,9 +711,17 @@ def format_status_report(cfg: AppConfig, controller: HostController) -> str:
             else ""
         )
         mem_note = f" | Mem Lock {mem_lock} MHz" if mem_lock is not None else ""
+        eff_core_off, eff_mem_off = resolve_target_oc_offsets(
+            cfg, thermal_step_offset=state.thermal_step_offset, lock_mem_clock_mhz=mem_lock
+        )
+        oc_note = (
+            f" | OC {eff_core_off:+d}/{eff_mem_off:+d} MHz"
+            if cfg.gpu.oc_offset_enabled
+            else ""
+        )
         lines.append(
             f"GPU ({gpu_name}) : {gpu.temp_c:.1f}C (stop {cfg.thermal.gpu_stop_c:.0f}C) | "
-            f"{gpu.power_w:.1f}W | {gpu.graphics_mhz} MHz (lock {cfg.gpu.lock_core_clock_mhz} MHz{step_note}){mem_note}"
+            f"{gpu.power_w:.1f}W | {gpu.graphics_mhz} MHz (lock {cfg.gpu.lock_core_clock_mhz} MHz{step_note}){mem_note}{oc_note}"
         )
         lines.append(
             f"GPU VRAM       : total={gpu.total_vram_mib} MiB | miner={gpu.miner_vram_mib} MiB | "
@@ -808,6 +915,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("top", help="Show live Top 5 most profitable coins for this GPU")
     p_asw = sub.add_parser("auto-switch", help="Enable, disable, or inspect net-profit auto-switcher")
     p_asw.add_argument("action", nargs="?", choices=("on", "off", "status"), default="status")
+    p_oc = sub.add_parser("oc", help="Enable, disable, or inspect NVML Core/Memory clock offsets")
+    p_oc.add_argument("action", nargs="?", choices=("on", "off", "status"), default="status")
+    p_oc.add_argument("--core", type=int, default=None, help="Core clock offset in MHz (e.g. 200)")
+    p_oc.add_argument("--mem", type=int, default=None, help="Memory clock offset in MHz (e.g. 1000)")
     sub.add_parser("test-alert", help="Send a test Telegram alert with live status")
     sub.add_parser("render-env", help="Regenerate miner.env from current config and secrets")
 
@@ -926,6 +1037,32 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         rc, msg = cmd_set_auto_switch(
             args.config, args.secrets, enabled=(args.action == "on"), controller=controller
+        )
+        print(msg, file=sys.stdout if rc == 0 else sys.stderr)
+        return rc
+    if args.command == "oc":
+        if args.action == "status":
+            from minner.nvml_oc import read_nvml_clock_offsets
+
+            live_oc = read_nvml_clock_offsets()
+            st = "ENABLED" if cfg.gpu.oc_offset_enabled else "DISABLED"
+            live_str = (
+                f" | live NVML: Core {live_oc.core_offset_mhz:+d} / Mem {live_oc.mem_offset_mhz:+d} MHz"
+                if live_oc is not None
+                else ""
+            )
+            print(
+                f"NVML OC Offset: {st} | configured: Core {cfg.gpu.core_clock_offset_mhz:+d} / "
+                f"Mem {cfg.gpu.mem_clock_offset_mhz:+d} MHz{live_str}"
+            )
+            return 0
+        rc, msg = cmd_set_oc_offset(
+            args.config,
+            args.secrets,
+            controller,
+            enabled=(args.action == "on"),
+            core_offset_mhz=args.core,
+            mem_offset_mhz=args.mem,
         )
         print(msg, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
