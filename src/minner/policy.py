@@ -11,6 +11,9 @@ from minner.gpu_tiers import can_step_down, resolve_effective_tuning
 from minner.telemetry import GpuHardwareInfo, GpuMetrics, NvmeTemps
 
 
+MANUAL_CLOCK_SOFT_GRACE_SECONDS = 90.0
+
+
 class MinerMode(str, Enum):
     STOPPED = "STOPPED"
     MINING = "MINING"
@@ -49,6 +52,7 @@ class WatchdogState:
     soft_hot_since: float | None = None
     soft_cool_since: float | None = None
     last_step_change_at: float | None = None
+    manual_clock_set_at: float | None = None
     last_profit_switch_at: float | None = None
     pending_switch_profile: str | None = None
     pending_switch_hits: int = 0
@@ -68,6 +72,7 @@ class WatchdogState:
             "soft_hot_since": self.soft_hot_since,
             "soft_cool_since": self.soft_cool_since,
             "last_step_change_at": self.last_step_change_at,
+            "manual_clock_set_at": self.manual_clock_set_at,
             "last_profit_switch_at": self.last_profit_switch_at,
             "pending_switch_profile": self.pending_switch_profile,
             "pending_switch_hits": self.pending_switch_hits,
@@ -111,6 +116,11 @@ class WatchdogState:
                 if data.get("last_step_change_at") is not None
                 else None
             ),
+            manual_clock_set_at=(
+                float(data["manual_clock_set_at"])
+                if data.get("manual_clock_set_at") is not None
+                else None
+            ),
             last_profit_switch_at=(
                 float(data["last_profit_switch_at"])
                 if data.get("last_profit_switch_at") is not None
@@ -140,6 +150,9 @@ def _thermal_breach_reason(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> 
             f"NVMe Composite {nvme.composite_c:.1f}C >= {cfg.thermal.nvme_composite_stop_c:.1f}C"
         )
     return "; ".join(reasons) if reasons else None
+
+
+thermal_breach_reason = _thermal_breach_reason
 
 
 def _thermal_resume_safe(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> bool:
@@ -191,6 +204,7 @@ def evaluate_policy(
     )
     next_state = replace(
         next_state,
+        manual_clock_set_at=state.manual_clock_set_at,
         last_profit_switch_at=state.last_profit_switch_at,
         pending_switch_profile=state.pending_switch_profile,
         pending_switch_hits=state.pending_switch_hits,
@@ -498,7 +512,11 @@ def _evaluate_policy_core(
     # 8. All checks passed -> mine (with optional dynamic thermal step-down / step-up).
     if state.mode == MinerMode.MINING:
         if cfg.thermal.dynamic_throttle_enabled:
-            hot_reason = _soft_hot_reason(cfg, gpu, nvme)
+            in_manual_grace = (
+                state.manual_clock_set_at is not None
+                and 0.0 <= (now_ts - state.manual_clock_set_at) < MANUAL_CLOCK_SOFT_GRACE_SECONDS
+            )
+            hot_reason = None if in_manual_grace else _soft_hot_reason(cfg, gpu, nvme)
             if hot_reason is not None and can_step_down(cfg.gpu.lock_core_clock_mhz, step_offset, hw):
                 hot_since = state.soft_hot_since if state.soft_hot_since is not None else now_ts
                 if (now_ts - hot_since) >= cfg.thermal.soft_throttle_hold_seconds:

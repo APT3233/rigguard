@@ -724,6 +724,93 @@ class TestTelegramBot(unittest.TestCase):
             self.assertIn("⚡", up_html)
             self.assertIn("TỰ ĐỘNG TĂNG MỨC TẢI", up_html)
 
+    def test_clock_menu_and_alerts_work_seamlessly_during_thermal_pause_manual_pause_and_step_down(self) -> None:
+        from minner.telegram_bot import alert_inline_markup
+        from minner.telemetry import GpuHardwareInfo
+
+        # 1. Step-down & thermal-pause alerts expose direct '⚡ Chỉnh Watt' button
+        step_cbs = {
+            btn["callback_data"]
+            for row in alert_inline_markup("thermal_step_down:-1")["inline_keyboard"]
+            for btn in row
+        }
+        self.assertIn("menu:clock", step_cbs)
+        pause_cbs = {
+            btn["callback_data"]
+            for row in alert_inline_markup("paused_thermal")["inline_keyboard"]
+            for btn in row
+        }
+        self.assertIn("menu:clock", pause_cbs)
+        self.assertIn("act:resume", pause_cbs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, secrets_path, miner_env_path, ctrl, _, handler = self._make_env(tmp, active=False)
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("nvme_sensor1_stop_c = 83.0", "nvme_sensor1_stop_c = 84.0"),
+                encoding="utf-8",
+            )
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+            idle_gpu = GpuMetrics(45.0, 15.0, 1300, 1200, 16311, 0, 1200)
+            warm_nvme = NvmeTemps(49.0, 80.0, "/sys/class/hwmon/hwmon1")
+
+            with (
+                patch("minner.telegram_bot.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.telegram_bot.read_gpu_metrics", return_value=idle_gpu),
+                patch("minner.telegram_bot.read_nvme_temps", return_value=warm_nvme),
+                patch("minner.telegram_bot.read_recent_hashrate", return_value=None),
+                patch("minner.cli.read_gpu_hardware_info", return_value=hw_5060),
+                patch("minner.cli.read_gpu_metrics", return_value=idle_gpu),
+                patch("minner.cli.read_nvme_temps", return_value=warm_nvme),
+            ):
+                # 2. PAUSED_MANUAL: /clock displays status + 1-tap resume button; clk:2400 saves clearly & act:resume_clock starts
+                ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_MANUAL, thermal_step_offset=-2))
+                r_clk_man = handler.handle_callback(chat_id="777888", data="menu:clock", now_ts=1000.0)
+                assert r_clk_man is not None
+                self.assertIn("TẠM DỪNG THỦ CÔNG", r_clk_man.text)
+                man_cbs = {
+                    btn["callback_data"]
+                    for row in (r_clk_man.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertIn("act:resume_clock", man_cbs)
+
+                r_set_man = handler.handle_callback(chat_id="777888", data="clk:2400", now_ts=1001.0)
+                assert r_set_man is not None
+                self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2400)
+                self.assertIn("đã lưu", r_set_man.text.lower())
+                self.assertEqual(ctrl.load_state().mode, MinerMode.PAUSED_MANUAL)
+                self.assertEqual(ctrl.load_state().thermal_step_offset, 0)
+
+                r_res_clk = handler.handle_callback(chat_id="777888", data="act:resume_clock", now_ts=1002.0)
+                assert r_res_clk is not None
+                self.assertEqual(ctrl.load_state().mode, MinerMode.STOPPED)
+                self.assertIn("bật lại", r_res_clk.text.lower())
+
+                # 3. PAUSED_THERMAL: lowering from 2400 -> 2000 MHz auto-resumes when temps < hard cutoff!
+                ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_THERMAL, thermal_step_offset=-1))
+                r_set_th = handler.handle_callback(chat_id="777888", data="clk:2000", now_ts=1010.0)
+                assert r_set_th is not None
+                self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2000)
+                self.assertEqual(ctrl.load_state().mode, MinerMode.STOPPED)
+                self.assertIn("tự bật lại", r_set_th.text.lower())
+
+                # 4. LOCKED_THERMAL: clk:2200 still saves config, preserves LOCKED_THERMAL, exposes act:unlock
+                ctrl.save_state(WatchdogState(mode=MinerMode.LOCKED_THERMAL, thermal_trip_timestamps=[1.0, 2.0, 3.0]))
+                r_set_lk = handler.handle_callback(chat_id="777888", data="clk:2200", now_ts=1020.0)
+                assert r_set_lk is not None
+                self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2200)
+                self.assertEqual(ctrl.load_state().mode, MinerMode.LOCKED_THERMAL)
+                lk_cbs = {
+                    btn["callback_data"]
+                    for row in (r_set_lk.reply_markup or {}).get("inline_keyboard", [])
+                    for btn in row
+                }
+                self.assertIn("act:unlock", lk_cbs)
+
 
 if __name__ == "__main__":
     unittest.main()

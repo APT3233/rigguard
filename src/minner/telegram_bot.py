@@ -171,7 +171,23 @@ def alert_inline_markup(event_key: str) -> dict[str, Any]:
         ]
     ]
     if event_key == "locked_thermal":
-        rows.insert(0, [{"text": "🔓 Mở khóa cầu dao nhiệt", "callback_data": "act:unlock"}])
+        rows.insert(
+            0,
+            [
+                {"text": "🔓 Mở khóa cầu dao nhiệt", "callback_data": "act:unlock"},
+                {"text": "⚡ Chỉnh Watt", "callback_data": "menu:clock"},
+            ],
+        )
+    elif event_key == "paused_thermal":
+        rows.insert(
+            0,
+            [
+                {"text": "⚡ Chỉnh Watt", "callback_data": "menu:clock"},
+                {"text": "▶️ Tiếp tục đào", "callback_data": "act:resume"},
+            ],
+        )
+    elif event_key.startswith("thermal_step_down"):
+        rows.insert(0, [{"text": "⚡ Chỉnh Watt", "callback_data": "menu:clock"}])
     return {"inline_keyboard": rows}
 
 
@@ -759,7 +775,11 @@ def _clock_menu_reply(
     if notice:
         lines.append(notice)
         lines.append("")
+    badge, mode_label = MODE_BADGES.get(state.mode, ("⚪", state.mode.value))
     lines.append(f"⚡ <b>CHỌN MỨC CÔNG SUẤT &amp; XUNG GPU ({_esc(gpu_name)})</b>")
+    lines.append(f"• Trạng thái: {badge} <b>{mode_label}</b>")
+    if state.mode != MinerMode.MINING and state.last_reason:
+        lines.append(f"• Ghi chú: <i>{_esc(state.last_reason)}</i>")
     if state.thermal_step_offset < 0:
         lines.append(
             f"• Mức đang chạy (hạ nhiệt bậc {state.thermal_step_offset}): "
@@ -801,6 +821,16 @@ def _clock_menu_reply(
         ssd_part = f" · SSD {t.nvme_sensor1_stop_c:.0f}°C" if t.nvme_sensor1_stop_c > 83.0 else ""
         btn_label = f"{mark}{t.icon} {t.label} · {t.clock_mhz} MHz (GPU {t.gpu_stop_c:.0f}°C{ssd_part})"
         rows.append([{"text": btn_label, "callback_data": f"clk:{t.clock_mhz}"}])
+    if state.mode == MinerMode.LOCKED_THERMAL:
+        rows.append([{"text": "🔓 Mở khóa cầu dao nhiệt", "callback_data": "act:unlock"}])
+    elif state.mode in (
+        MinerMode.PAUSED_MANUAL,
+        MinerMode.PAUSED_THERMAL,
+        MinerMode.PAUSED_BOOT_DELAY,
+        MinerMode.PAUSED_GPU_BUSY,
+        MinerMode.PAUSED_TELEMETRY_ERR,
+    ):
+        rows.append([{"text": "▶️ Bật đào ngay với mức này", "callback_data": "act:resume_clock"}])
     if is_oc_feature_enabled():
         rows.append(
             [
@@ -1066,6 +1096,54 @@ def _safety_menu_reply(
     return BotReply(text="\n".join(lines), reply_markup=markup, toast=toast)
 
 
+def _format_clock_change_feedback(
+    new_cfg: AppConfig,
+    hw: Any,
+    mhz: int,
+    prev_mode: MinerMode,
+    new_mode: MinerMode,
+) -> tuple[str, str]:
+    t_new = resolve_tier_for_clock(mhz, hw)
+    ssd_notice = (
+        f" · ngắt SSD <b>≥ {t_new.nvme_sensor1_stop_c:.0f}°C</b>"
+        if new_cfg.thermal.nvme_monitoring
+        else ""
+    )
+    spec = (
+        f"{t_new.icon} <b>{_esc(t_new.label)}</b> "
+        f"(<code>{mhz} MHz</code> · PL <code>{new_cfg.gpu.power_limit_w}W</code> · "
+        f"ngắt GPU <b>≥ {t_new.gpu_stop_c:.0f}°C</b>{ssd_notice})"
+    )
+    if new_mode == MinerMode.MINING:
+        return (
+            f"⚡ <b>OK — Đã chuyển &amp; áp dụng trực tiếp sang</b> {spec}.",
+            f"{t_new.icon} {mhz} MHz (áp dụng ngay)",
+        )
+    if prev_mode == MinerMode.PAUSED_THERMAL and new_mode == MinerMode.STOPPED:
+        return (
+            f"⚡ <b>OK — Đã hạ xuống</b> {spec} <b>&amp; tự bật lại máy đào</b> (chạy trong vài giây).",
+            f"{t_new.icon} {mhz} MHz · Tự bật lại đào",
+        )
+    if new_mode == MinerMode.LOCKED_THERMAL:
+        return (
+            f"⚡ <b>OK — Đã lưu mức</b> {spec}.\n"
+            f"<i>Máy đang KHÓA MẠCH NHIỆT — bấm 🔓 Mở khóa bên dưới để chạy lại.</i>",
+            f"Đã lưu {mhz} MHz (đang khóa nhiệt)",
+        )
+    if new_mode == MinerMode.PAUSED_THERMAL:
+        return (
+            f"⚡ <b>OK — Đã lưu mức</b> {spec}.\n"
+            f"<i>Máy đang tạm dừng quá nhiệt — chờ nguội hoặc bấm ▶️ Bật đào ngay bên dưới.</i>",
+            f"Đã lưu {mhz} MHz (đang chờ nguội)",
+        )
+    _, mode_label = MODE_BADGES.get(new_mode, ("⚪", new_mode.value))
+    return (
+        f"⚡ <b>OK — Đã lưu mức</b> {spec}.\n"
+        f"<i>Máy đang {mode_label.lower()} — bấm ▶️ Bật đào ngay bên dưới để chạy với mức mới.</i>",
+        f"Đã lưu {mhz} MHz (đang tạm dừng)",
+    )
+
+
 def _default_api_caller(
     bot_token: str,
     method: str,
@@ -1322,9 +1400,16 @@ class TelegramBotHandler:
                     self.controller,
                     notice=f"❌ <b>ERROR:</b> Giá trị không hợp lệ <code>{_esc(args[0])}</code> (phạm vi {SAFE_CLOCK_MIN_MHZ}–{SAFE_CLOCK_MAX_MHZ} MHz).",
                 )
+            prev_mode = self.controller.load_state().mode
             hw = read_gpu_hardware_info()
             rc, msg = cmd_set_clock(
-                self.config_path, self.secrets_path, self.controller, mhz, now_ts=now, hw=hw
+                self.config_path,
+                self.secrets_path,
+                self.controller,
+                mhz,
+                now_ts=now,
+                hw=hw,
+                miner_env_path=self.miner_env_path,
             )
             new_cfg = load_config(self.config_path, self.secrets_path)
             if rc != 0:
@@ -1333,11 +1418,9 @@ class TelegramBotHandler:
                     self.controller,
                     notice=f"❌ <b>ERROR:</b> <code>{_esc(msg)}</code>",
                 )
-            return _clock_menu_reply(
-                new_cfg,
-                self.controller,
-                notice=f"⚡ <b>OK — Đã đặt xung GPU: <code>{mhz} MHz</code></b>.",
-            )
+            new_mode = self.controller.load_state().mode
+            notice, _ = _format_clock_change_feedback(new_cfg, hw, mhz, prev_mode, new_mode)
+            return _clock_menu_reply(new_cfg, self.controller, notice=notice)
 
         if cmd_token == "/oc":
             if args and args[0].lower() == "off":
@@ -1680,6 +1763,30 @@ class TelegramBotHandler:
                 toast=f"Đã {state_txt.lower()} Auto-Profit-Switch",
             )
 
+        if cb == "act:resume_clock":
+            rc, out = self._run_to_result(
+                lambda sink: cmd_resume(
+                    cfg, self.controller, miner_env_path=self.miner_env_path, now_ts=now, sink=sink
+                )
+            )
+            if rc != 0:
+                return _clock_menu_reply(
+                    cfg,
+                    self.controller,
+                    notice=f"⛔ <b>Không thể bật lại máy đào:</b> <code>{_esc(out)}</code>",
+                    toast="Không thể bật lại (kiểm tra khóa nhiệt)",
+                )
+            return _clock_menu_reply(
+                cfg,
+                self.controller,
+                notice=(
+                    f"▶️ <b>OK — Đã bật lại máy đào</b> với mức "
+                    f"<code>{cfg.gpu.lock_core_clock_mhz} MHz</code> / PL <code>{cfg.gpu.power_limit_w}W</code> "
+                    f"(chạy trong vài giây)."
+                ),
+                toast="Đã bật lại máy đào",
+            )
+
         if cb == "act:resume":
             rc, out = self._run_to_result(
                 lambda sink: cmd_resume(
@@ -1801,9 +1908,16 @@ class TelegramBotHandler:
                 mhz = int(raw_mhz)
             except ValueError:
                 return _clock_menu_reply(cfg, self.controller, notice="❌ Giá trị xung không hợp lệ.", toast="Lỗi xung")
+            prev_mode = self.controller.load_state().mode
             hw = read_gpu_hardware_info()
             rc, msg = cmd_set_clock(
-                self.config_path, self.secrets_path, self.controller, mhz, now_ts=now, hw=hw
+                self.config_path,
+                self.secrets_path,
+                self.controller,
+                mhz,
+                now_ts=now,
+                hw=hw,
+                miner_env_path=self.miner_env_path,
             )
             new_cfg = load_config(self.config_path, self.secrets_path)
             if rc != 0:
@@ -1813,22 +1927,9 @@ class TelegramBotHandler:
                     notice=f"❌ <b>Lỗi chỉnh xung:</b> <code>{_esc(msg)}</code>",
                     toast="Chỉnh xung thất bại",
                 )
-            t_new = resolve_tier_for_clock(mhz, hw)
-            ssd_notice = (
-                f" · ngắt SSD <b>≥ {t_new.nvme_sensor1_stop_c:.0f}°C</b>"
-                if new_cfg.thermal.nvme_monitoring
-                else ""
-            )
-            return _clock_menu_reply(
-                new_cfg,
-                self.controller,
-                notice=(
-                    f"⚡ <b>OK — Đã chuyển sang {t_new.icon} {_esc(t_new.label)}</b> "
-                    f"(<code>{mhz} MHz</code> · PL <code>{new_cfg.gpu.power_limit_w}W</code> · "
-                    f"ngắt GPU <b>≥ {t_new.gpu_stop_c:.0f}°C</b>{ssd_notice})."
-                ),
-                toast=f"{t_new.icon} {mhz} MHz (GPU {t_new.gpu_stop_c:.0f}°C / SSD {t_new.nvme_sensor1_stop_c:.0f}°C)",
-            )
+            new_mode = self.controller.load_state().mode
+            notice, toast = _format_clock_change_feedback(new_cfg, hw, mhz, prev_mode, new_mode)
+            return _clock_menu_reply(new_cfg, self.controller, notice=notice, toast=toast)
 
         return _home_menu_reply(cfg, self.controller, toast="Nút không hợp lệ")
 

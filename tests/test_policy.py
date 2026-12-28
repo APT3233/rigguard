@@ -373,6 +373,50 @@ class TestPolicy(unittest.TestCase):
         assert alert5 is not None
         self.assertEqual(alert5.event_key, "thermal_step_up:0")
 
+    def test_manual_clock_set_gives_90s_soft_grace_while_preserving_immediate_hard_cutoff(self) -> None:
+        from minner.telemetry import GpuHardwareInfo
+
+        high_cfg = self._make_high_tier_cfg()
+        hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+        state = WatchdogState(mode=MinerMode.MINING, manual_clock_set_at=1000.0)
+
+        # Within 90s grace after manual clock set: warm 76.5C (>= soft 76.0C, < hard 78.0C) must NOT step down
+        s1, a1, alert1 = evaluate_policy(
+            state, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1020.0, hw=hw_5060
+        )
+        self.assertEqual(a1, Action.NOOP)
+        self.assertEqual(s1.thermal_step_offset, 0)
+        self.assertIsNone(s1.soft_hot_since)
+        self.assertIsNone(alert1)
+        self.assertEqual(s1.manual_clock_set_at, 1000.0)
+
+        s2, a2, _ = evaluate_policy(
+            s1, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1089.0, hw=hw_5060
+        )
+        self.assertEqual(a2, Action.NOOP)
+        self.assertEqual(s2.thermal_step_offset, 0)
+
+        # Hard thermal breach (>= 78.0C) MUST still stop immediately even inside grace window!
+        s_hard, a_hard, alert_hard = evaluate_policy(
+            s1, high_cfg, make_gpu(temp_c=78.0), make_nvme(), now_ts=1030.0, hw=hw_5060
+        )
+        self.assertEqual(s_hard.mode, MinerMode.PAUSED_THERMAL)
+        self.assertEqual(a_hard, Action.STOP)
+        self.assertIsNotNone(alert_hard)
+
+        # After 90s grace expires (t=1090 -> hold 20s -> t=1110), soft step-down works normally again
+        s3, a3, _ = evaluate_policy(
+            s2, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1090.0, hw=hw_5060
+        )
+        self.assertEqual(a3, Action.NOOP)
+        self.assertEqual(s3.soft_hot_since, 1090.0)
+        s4, a4, alert4 = evaluate_policy(
+            s3, high_cfg, make_gpu(temp_c=76.5), make_nvme(), now_ts=1110.0, hw=hw_5060
+        )
+        self.assertEqual(a4, Action.RETUNE)
+        self.assertEqual(s4.thermal_step_offset, -1)
+        self.assertIsNotNone(alert4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,11 +108,11 @@ class WatchdogRunner:
             uptime = read_system_uptime_seconds()
         else:
             uptime = None
-        self._reload_config_if_possible()
         if self._gpu_hw is None:
             self._gpu_hw = read_gpu_hardware_info()
 
         with self.controller.state_lock():
+            self._reload_config_if_possible()
             state = self.controller.load_state()
             miner_pids = self.controller.get_miner_cgroup_pids()
             gpu = None

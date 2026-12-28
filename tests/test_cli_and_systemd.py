@@ -515,6 +515,111 @@ class TestCliAndSystemd(unittest.TestCase):
                 self.assertTrue(cfg_leg.gpu.oc_offset_enabled)
                 self.assertEqual((cfg_leg.gpu.core_clock_offset_mhz, cfg_leg.gpu.mem_clock_offset_mhz), (150, 500))
 
+    def test_cmd_set_clock_works_while_paused_auto_resumes_cooler_thermal_pause_and_resume_resets_step_offset(self) -> None:
+        from unittest.mock import patch
+
+        from minner.cli import cmd_set_clock
+        from minner.telemetry import GpuHardwareInfo, GpuMetrics, NvmeTemps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                EXAMPLE_CONFIG.read_text(encoding="utf-8")
+                .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
+                .replace("power_limit_w = 150", "power_limit_w = 160")
+                .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
+                .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0")
+                .replace("nvme_sensor1_stop_c = 83.0", "nvme_sensor1_stop_c = 84.0")
+                .replace("nvme_sensor1_resume_c = 78.0", "nvme_sensor1_resume_c = 79.0"),
+                encoding="utf-8",
+            )
+            secrets_path = Path(tmp) / "secrets.env"
+            secrets_path.write_text("MINER_WALLET=krx9a8b7c6d\nWORKER_NAME=rig1\n", encoding="utf-8")
+            miner_env_path = Path(tmp) / "miner.env"
+            ctrl = HostController("gpu-miner.service", Path(tmp) / "state.json", runner=FakeRunner())
+            hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)
+
+            # 1. PAUSED_THERMAL + lowering tier (2700 -> 2000) when temps are below hard cutoff -> auto-resumes!
+            ctrl.save_state(
+                WatchdogState(
+                    mode=MinerMode.PAUSED_THERMAL,
+                    thermal_step_offset=-2,
+                    cooldown_since=1000.0,
+                )
+            )
+            cool_enough_gpu = GpuMetrics(45.0, 16.0, 1300, 1200, 16311, 0, 1200)
+            safe_nvme = NvmeTemps(49.0, 80.5, "/sys/class/hwmon/hwmon1")  # < 83C hard stop, > 78C resume
+            with (
+                patch("minner.cli.read_gpu_metrics", return_value=cool_enough_gpu),
+                patch("minner.cli.read_nvme_temps", return_value=safe_nvme),
+            ):
+                rc1, msg1 = cmd_set_clock(
+                    cfg_path,
+                    secrets_path,
+                    ctrl,
+                    2000,
+                    now_ts=1100.0,
+                    hw=hw_5060,
+                    miner_env_path=miner_env_path,
+                )
+            self.assertEqual(rc1, 0)
+            self.assertIn("resuming", msg1.lower())
+            st1 = ctrl.load_state()
+            self.assertEqual(st1.mode, MinerMode.STOPPED)
+            self.assertEqual(st1.thermal_step_offset, 0)
+            self.assertEqual(st1.manual_clock_set_at, 1100.0)
+            self.assertIsNone(st1.cooldown_since)
+            self.assertTrue(miner_env_path.is_file())
+
+            # 2. PAUSED_THERMAL + lowering tier (2700 -> 2000) while STILL >= hard cutoff (84.5C) -> stays PAUSED_THERMAL
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700"),
+                encoding="utf-8",
+            )
+            ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_THERMAL, thermal_step_offset=-1))
+            still_hot_nvme = NvmeTemps(52.0, 84.5, "/sys/class/hwmon/hwmon1")
+            with (
+                patch("minner.cli.read_gpu_metrics", return_value=cool_enough_gpu),
+                patch("minner.cli.read_nvme_temps", return_value=still_hot_nvme),
+            ):
+                rc2, _ = cmd_set_clock(
+                    cfg_path, secrets_path, ctrl, 2000, now_ts=1200.0, hw=hw_5060, miner_env_path=miner_env_path
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2000)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.PAUSED_THERMAL)
+            self.assertEqual(ctrl.load_state().thermal_step_offset, 0)
+
+            # 3. PAUSED_THERMAL + raising tier (2000 -> 2700) must NOT auto-bypass thermal cooldown
+            with (
+                patch("minner.cli.read_gpu_metrics", return_value=cool_enough_gpu),
+                patch("minner.cli.read_nvme_temps", return_value=safe_nvme),
+            ):
+                rc3, _ = cmd_set_clock(
+                    cfg_path, secrets_path, ctrl, 2700, now_ts=1300.0, hw=hw_5060, miner_env_path=miner_env_path
+                )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2700)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.PAUSED_THERMAL)
+
+            # 4. PAUSED_MANUAL + cmd_set_clock saves config & resets step_offset while staying PAUSED_MANUAL;
+            #    then cmd_resume also resets any residual thermal_step_offset back to 0!
+            ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_MANUAL, thermal_step_offset=-3))
+            rc4, _ = cmd_set_clock(cfg_path, secrets_path, ctrl, 2400, now_ts=1400.0, hw=hw_5060)
+            self.assertEqual(rc4, 0)
+            self.assertEqual(load_config(cfg_path, secrets_path).gpu.lock_core_clock_mhz, 2400)
+            self.assertEqual(ctrl.load_state().mode, MinerMode.PAUSED_MANUAL)
+            self.assertEqual(ctrl.load_state().thermal_step_offset, 0)
+            self.assertEqual(ctrl.load_state().manual_clock_set_at, 1400.0)
+
+            ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_THERMAL, thermal_step_offset=-3))
+            cfg_now = load_config(cfg_path, secrets_path)
+            self.assertEqual(cmd_resume(cfg_now, ctrl, miner_env_path=miner_env_path, now_ts=1500.0), 0)
+            st_res = ctrl.load_state()
+            self.assertEqual(st_res.mode, MinerMode.STOPPED)
+            self.assertEqual(st_res.thermal_step_offset, 0)
+            self.assertEqual(st_res.manual_clock_set_at, 1500.0)
+
 
 if __name__ == "__main__":
     unittest.main()

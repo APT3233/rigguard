@@ -39,7 +39,7 @@ from minner.gpu_tiers import (
 from minner.notifier import TelegramNotifier
 from minner.nvml_oc import is_oc_feature_enabled, resolve_target_oc_offsets, validate_oc_offsets
 from minner.platform_paths import atomic_write_private, default_paths_for_platform, is_windows
-from minner.policy import MinerMode, WatchdogState
+from minner.policy import MinerMode, WatchdogState, thermal_breach_reason
 from minner.telemetry import (
     GpuHardwareInfo,
     TelemetryError,
@@ -248,8 +248,11 @@ def cmd_resume(
             manual_pause_until=None,
             consecutive_telemetry_errors=0,
             boot_delay_bypassed_at=now,
+            thermal_step_offset=0,
             soft_hot_since=None,
             soft_cool_since=None,
+            last_step_change_at=now,
+            manual_clock_set_at=now,
             last_reason="Resumed by operator; watchdog will start mining if telemetry is safe",
             updated_at=now,
         )
@@ -436,8 +439,9 @@ def cmd_set_clock(
     clock_mhz: int,
     now_ts: float | None = None,
     hw: GpuHardwareInfo | None = None,
+    miner_env_path: Path | None = None,
 ) -> tuple[int, str]:
-    """Update lock_core_clock_mhz + adaptive power/GPU-thermal limits safely and apply live if mining."""
+    """Update lock_core_clock_mhz + adaptive power/GPU-thermal limits safely across all miner states."""
     detected_hw = hw if hw is not None else read_gpu_hardware_info()
     max_safe_clk = (
         min(SAFE_CLOCK_MAX_MHZ, detected_hw.max_graphics_mhz)
@@ -456,6 +460,7 @@ def cmd_set_clock(
     now = time.time() if now_ts is None else now_ts
     with controller.state_lock():
         cur_cfg = load_config(config_path, secrets_path)
+        prev_clock_mhz = cur_cfg.gpu.lock_core_clock_mhz
         target_pl = max(
             cur_cfg.gpu.min_power_limit_w,
             min(cur_cfg.gpu.max_power_limit_w, tier.power_limit_w),
@@ -474,6 +479,7 @@ def cmd_set_clock(
         new_cfg = load_config(config_path, secrets_path)
         state = controller.load_state()
         applied_live = False
+        auto_resumed = False
         if state.mode == MinerMode.MINING:
             mem_lock = resolve_target_mem_clock_mhz(new_cfg)
             core_off, mem_off = resolve_target_oc_offsets(
@@ -494,6 +500,8 @@ def cmd_set_clock(
                     thermal_step_offset=0,
                     soft_hot_since=None,
                     soft_cool_since=None,
+                    last_step_change_at=now,
+                    manual_clock_set_at=now,
                     last_reason=(
                         f"Set tier {tier.label} ({clock_mhz} MHz, PL {target_pl}W, "
                         f"GPU stop {tier.gpu_stop_c:.0f}C, SSD stop {tier.nvme_sensor1_stop_c:.0f}C)"
@@ -501,18 +509,72 @@ def cmd_set_clock(
                     updated_at=now,
                 )
             )
-        elif state.thermal_step_offset != 0:
+        elif state.mode == MinerMode.PAUSED_THERMAL:
+            can_auto_resume = False
+            if clock_mhz < prev_clock_mhz and not validate_live_config(new_cfg):
+                try:
+                    live_gpu = read_gpu_metrics()
+                    live_nvme = read_nvme_temps(enabled=new_cfg.thermal.nvme_monitoring)
+                    can_auto_resume = thermal_breach_reason(new_cfg, live_gpu, live_nvme) is None
+                except TelemetryError:
+                    can_auto_resume = False
+            if can_auto_resume:
+                if miner_env_path is not None:
+                    write_miner_env(new_cfg, miner_env_path)
+                auto_resumed = True
+                controller.save_state(
+                    replace(
+                        state,
+                        mode=MinerMode.STOPPED,
+                        cooldown_since=None,
+                        vram_clear_since=None,
+                        manual_pause_until=None,
+                        consecutive_telemetry_errors=0,
+                        boot_delay_bypassed_at=now,
+                        thermal_step_offset=0,
+                        soft_hot_since=None,
+                        soft_cool_since=None,
+                        last_step_change_at=now,
+                        manual_clock_set_at=now,
+                        last_reason=(
+                            f"Lowered tier to {tier.label} ({clock_mhz} MHz); resuming automatically"
+                        ),
+                        updated_at=now,
+                    )
+                )
+            else:
+                controller.save_state(
+                    replace(
+                        state,
+                        thermal_step_offset=0,
+                        soft_hot_since=None,
+                        soft_cool_since=None,
+                        last_step_change_at=now,
+                        manual_clock_set_at=now,
+                        updated_at=now,
+                    )
+                )
+        else:
             controller.save_state(
                 replace(
                     state,
                     thermal_step_offset=0,
                     soft_hot_since=None,
                     soft_cool_since=None,
+                    last_step_change_at=now,
+                    manual_clock_set_at=now,
                     updated_at=now,
                 )
             )
 
-    suffix = " (applied live)" if applied_live else " (saved; applies on next start)"
+    if applied_live:
+        suffix = " (applied live)"
+    elif auto_resumed:
+        suffix = " (cooler tier saved; resuming automatically)"
+    elif state.mode == MinerMode.PAUSED_THERMAL:
+        suffix = " (saved; waiting for thermal cooldown)"
+    else:
+        suffix = " (saved; applies on next start)"
     return (
         0,
         f"OK: {tier.icon} {tier.label} — {clock_mhz} MHz, PL {target_pl}W, "
@@ -953,7 +1015,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "switch":
         return cmd_switch(args.config, args.secrets, args.miner_env, controller, args.profile)
     if args.command == "clock":
-        rc, msg = cmd_set_clock(args.config, args.secrets, controller, args.mhz)
+        rc, msg = cmd_set_clock(
+            args.config, args.secrets, controller, args.mhz, miner_env_path=args.miner_env
+        )
         print(msg, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
     if args.command == "logs":
