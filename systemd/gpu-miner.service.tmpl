@@ -46,12 +46,13 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 IPAddressDeny=localhost 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
 IPAddressAllow=127.0.0.53/32 127.0.0.54/32
 
-# Resource Guardrails (0 swap to protect NVMe; 1536M accommodates KRig v1.8.2 + CUDA 13)
+# Resource Guardrails (0 swap to protect NVMe; 1536M accommodates KRig v1.8.2 + CUDA 13;
+# Nice=0 avoids GPU kernel dispatch starvation under Nice=10+ CPU batch/fuzzing jobs while CPUQuota=100% caps to 1 thread)
 MemoryMax=1536M
 MemorySwapMax=0
 CPUQuota=100%
 TasksMax=64
-Nice=15
+Nice=0
 IOSchedulingClass=idle
 
 [Install]

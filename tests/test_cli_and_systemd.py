@@ -63,6 +63,7 @@ class TestCliAndSystemd(unittest.TestCase):
             "MemoryMax=1536M",
             "MemorySwapMax=0",
             "CPUQuota=100%",
+            "Nice=0",
             "DevicePolicy=closed",
             "DeviceAllow=/dev/nvidia0 rw",
             "DeviceAllow=/dev/nvidiactl rw",
