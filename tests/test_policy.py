@@ -54,7 +54,13 @@ class TestPolicy(unittest.TestCase):
 
     def test_thermal_cutoff_on_nvme_sensor1_and_composite(self) -> None:
         state = WatchdogState(mode=MinerMode.MINING)
-        s1, a1, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=83.0), now_ts=1000.0)
+        # 84.8C NVMe Sensor 1 with normal Composite 50C must stay MINING without tripping
+        s_ok, a_ok, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=84.8), now_ts=1000.0)
+        self.assertEqual(s_ok.mode, MinerMode.MINING)
+        self.assertEqual(a_ok, Action.NOOP)
+        self.assertIsNone(s_ok.soft_hot_since)
+
+        s1, a1, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=90.0), now_ts=1000.0)
         self.assertEqual(s1.mode, MinerMode.PAUSED_THERMAL)
         self.assertEqual(a1, Action.STOP)
 
@@ -64,33 +70,33 @@ class TestPolicy(unittest.TestCase):
 
     def test_thermal_cooldown_requires_full_300s_below_resume_thresholds(self) -> None:
         state = WatchdogState(mode=MinerMode.MINING)
-        state, _, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=83.5), now_ts=1000.0)
+        state, _, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=90.5), now_ts=1000.0)
         self.assertEqual(state.mode, MinerMode.PAUSED_THERMAL)
 
-        # Still too warm (sensor1=79 > 78) -> cooldown does not start
-        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=55.0), make_nvme(sensor1_c=79.0), now_ts=1100.0)
+        # Still too warm (sensor1=85 > 84) -> cooldown does not start
+        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=55.0), make_nvme(sensor1_c=85.0), now_ts=1100.0)
         self.assertEqual(state.mode, MinerMode.PAUSED_THERMAL)
         self.assertEqual(action, Action.NOOP)
         self.assertIsNone(state.cooldown_since)
 
         # Drops to safe resume levels at t=1200 -> starts 300s cooldown
-        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=77.5, composite_c=55.0), now_ts=1200.0)
+        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=83.5, composite_c=55.0), now_ts=1200.0)
         self.assertEqual(state.mode, MinerMode.PAUSED_THERMAL)
         self.assertEqual(state.cooldown_since, 1200.0)
 
         # At 299s -> still waiting
-        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=77.5, composite_c=55.0), now_ts=1499.0)
+        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=83.5, composite_c=55.0), now_ts=1499.0)
         self.assertEqual(state.mode, MinerMode.PAUSED_THERMAL)
         self.assertEqual(action, Action.NOOP)
 
         # At 300s -> resumes
-        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=77.5, composite_c=55.0), now_ts=1500.0)
+        state, action, _ = evaluate_policy(state, CFG, make_gpu(temp_c=58.0), make_nvme(sensor1_c=83.5, composite_c=55.0), now_ts=1500.0)
         self.assertEqual(state.mode, MinerMode.MINING)
         self.assertEqual(action, Action.START)
 
     def test_circuit_breaker_locks_permanently_on_third_trip_within_1h(self) -> None:
         state = WatchdogState(mode=MinerMode.MINING, thermal_trip_timestamps=[100.0, 900.0])
-        state, action, alert = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=84.0), now_ts=2000.0)
+        state, action, alert = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=91.0), now_ts=2000.0)
         self.assertEqual(state.mode, MinerMode.LOCKED_THERMAL)
         self.assertEqual(action, Action.STOP)
         self.assertIsNotNone(alert)
@@ -105,7 +111,7 @@ class TestPolicy(unittest.TestCase):
     def test_old_thermal_trips_outside_1h_window_are_pruned(self) -> None:
         state = WatchdogState(mode=MinerMode.MINING, thermal_trip_timestamps=[100.0, 200.0])
         # now=4000 -> both old trips > 3600s old, pruned -> only 1 trip now
-        state, action, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=84.0), now_ts=4000.0)
+        state, action, _ = evaluate_policy(state, CFG, make_gpu(), make_nvme(sensor1_c=91.0), now_ts=4000.0)
         self.assertEqual(state.mode, MinerMode.PAUSED_THERMAL)
         self.assertEqual(len(state.thermal_trip_timestamps), 1)
         self.assertEqual(action, Action.STOP)

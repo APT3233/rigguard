@@ -27,7 +27,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.gpu.lock_core_clock_mhz, 2000)
         self.assertEqual(cfg.gpu.low_mem_clock_mhz, 810)
         self.assertEqual(cfg.thermal.gpu_stop_c, 72.0)
-        self.assertEqual(cfg.thermal.nvme_sensor1_stop_c, 83.0)
+        self.assertEqual(cfg.thermal.nvme_sensor1_stop_c, 90.0)
         self.assertEqual(cfg.thermal.nvme_composite_stop_c, 65.0)
         self.assertEqual(cfg.thermal.breaker_max_trips, 3)
         self.assertTrue(cfg.thermal.dynamic_throttle_enabled)
@@ -84,7 +84,7 @@ class TestConfig(unittest.TestCase):
     def test_rejects_resume_threshold_gte_stop_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             raw = EXAMPLE_CONFIG.read_text(encoding="utf-8").replace(
-                "nvme_sensor1_resume_c = 78.0", "nvme_sensor1_resume_c = 83.0"
+                "nvme_sensor1_resume_c = 84.0", "nvme_sensor1_resume_c = 90.0"
             )
             cfg_path = Path(tmp) / "config.toml"
             cfg_path.write_text(raw, encoding="utf-8")

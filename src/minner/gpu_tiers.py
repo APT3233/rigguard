@@ -21,24 +21,24 @@ class GpuPowerTier:
     power_limit_w: int
     gpu_stop_c: float
     gpu_resume_c: float
-    nvme_sensor1_stop_c: float = 83.0
-    nvme_sensor1_resume_c: float = 78.0
+    nvme_sensor1_stop_c: float = 90.0
+    nvme_sensor1_resume_c: float = 84.0
 
 
 RTX5060TI_TIERS: tuple[GpuPowerTier, ...] = (
-    GpuPowerTier("quiet", "❄️", "Siêu êm (~68W)", 2000, "~68W", 150, 70.0, 58.0, 83.0, 78.0),
-    GpuPowerTier("mild", "🟢", "Dịu (~85W)", 2200, "~85W", 150, 72.0, 60.0, 83.0, 78.0),
-    GpuPowerTier("balanced", "⭐", "Chuẩn 100W (~100W)", 2400, "~100W", 150, 73.0, 61.0, 83.0, 78.0),
-    GpuPowerTier("strong", "🔥", "Mạnh (~115W)", 2550, "~115W", 150, 75.0, 63.0, 83.0, 78.0),
-    GpuPowerTier("high", "🚀", "Cao (~130W)", 2700, "~130W", 160, 78.0, 66.0, 84.0, 79.0),
+    GpuPowerTier("quiet", "❄️", "Siêu êm (~68W)", 2000, "~68W", 150, 70.0, 58.0, 90.0, 84.0),
+    GpuPowerTier("mild", "🟢", "Dịu (~85W)", 2200, "~85W", 150, 72.0, 60.0, 90.0, 84.0),
+    GpuPowerTier("balanced", "⭐", "Chuẩn 100W (~100W)", 2400, "~100W", 150, 73.0, 61.0, 90.0, 84.0),
+    GpuPowerTier("strong", "🔥", "Mạnh (~115W)", 2550, "~115W", 150, 75.0, 63.0, 90.0, 84.0),
+    GpuPowerTier("high", "🚀", "Cao (~130W)", 2700, "~130W", 160, 78.0, 66.0, 92.0, 86.0),
 )
 
 RTX3060_TIERS: tuple[GpuPowerTier, ...] = (
-    GpuPowerTier("quiet", "❄️", "Siêu êm (~90W)", 1200, "~90W", 110, 70.0, 58.0, 83.0, 78.0),
-    GpuPowerTier("mild", "🟢", "Dịu (~110W)", 1400, "~110W", 125, 72.0, 60.0, 83.0, 78.0),
-    GpuPowerTier("balanced", "⭐", "Cân bằng (~125W)", 1550, "~125W", 135, 74.0, 62.0, 83.0, 78.0),
-    GpuPowerTier("strong", "🔥", "Mạnh (~140W)", 1700, "~140W", 150, 76.0, 64.0, 83.0, 78.0),
-    GpuPowerTier("high", "🚀", "Cao (~160W)", 1850, "~160W", 165, 79.0, 67.0, 84.0, 79.0),
+    GpuPowerTier("quiet", "❄️", "Siêu êm (~90W)", 1200, "~90W", 110, 70.0, 58.0, 90.0, 84.0),
+    GpuPowerTier("mild", "🟢", "Dịu (~110W)", 1400, "~110W", 125, 72.0, 60.0, 90.0, 84.0),
+    GpuPowerTier("balanced", "⭐", "Cân bằng (~125W)", 1550, "~125W", 135, 74.0, 62.0, 90.0, 84.0),
+    GpuPowerTier("strong", "🔥", "Mạnh (~140W)", 1700, "~140W", 150, 76.0, 64.0, 90.0, 84.0),
+    GpuPowerTier("high", "🚀", "Cao (~160W)", 1850, "~160W", 165, 79.0, 67.0, 92.0, 86.0),
 )
 
 
@@ -91,11 +91,11 @@ def get_tiers_for_gpu(hw: GpuHardwareInfo | None = None) -> tuple[GpuPowerTier, 
     pl_span = max(0, def_pl - min_pl)
 
     specs = [
-        ("quiet", "❄️", "Siêu êm", 0.62, 0.10, 70.0, 58.0, 83.0, 78.0),
-        ("mild", "🟢", "Dịu", 0.70, 0.35, 72.0, 60.0, 83.0, 78.0),
-        ("balanced", "⭐", "Cân bằng", 0.77, 0.55, 74.0, 62.0, 83.0, 78.0),
-        ("strong", "🔥", "Mạnh", 0.83, 0.75, 76.0, 64.0, 83.0, 78.0),
-        ("high", "🚀", "Cao", 0.89, 0.95, 78.0, 66.0, 84.0, 79.0),
+        ("quiet", "❄️", "Siêu êm", 0.62, 0.10, 70.0, 58.0, 90.0, 84.0),
+        ("mild", "🟢", "Dịu", 0.70, 0.35, 72.0, 60.0, 90.0, 84.0),
+        ("balanced", "⭐", "Cân bằng", 0.77, 0.55, 74.0, 62.0, 90.0, 84.0),
+        ("strong", "🔥", "Mạnh", 0.83, 0.75, 76.0, 64.0, 90.0, 84.0),
+        ("high", "🚀", "Cao", 0.89, 0.95, 78.0, 66.0, 92.0, 86.0),
     ]
     tiers: list[GpuPowerTier] = []
     for key, icon, title, clk_frac, pl_frac, stop_c, res_c, nvme_stop_c, nvme_res_c in specs:

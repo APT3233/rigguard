@@ -178,16 +178,16 @@ class TestCrossPlatform(unittest.TestCase):
                 self.assertEqual(cfg_1700.gpu.power_limit_w, 150)
                 self.assertEqual(cfg_1700.thermal.gpu_stop_c, 76.0)
                 self.assertEqual(cfg_1700.thermal.gpu_resume_c, 64.0)
-                self.assertEqual(cfg_1700.thermal.nvme_sensor1_stop_c, 83.0)
-                self.assertEqual(cfg_1700.thermal.nvme_sensor1_resume_c, 78.0)
+                self.assertEqual(cfg_1700.thermal.nvme_sensor1_stop_c, 90.0)
+                self.assertEqual(cfg_1700.thermal.nvme_sensor1_resume_c, 84.0)
 
                 # Clicking RTX 3060 High tier (1850 MHz) raises NVMe Sensor1 cutoff +1C to 84C (resume 79C)
                 cb_1850 = handler.handle_callback(chat_id="555666", data="clk:1850", now_ts=1002.5)
                 assert cb_1850 is not None
                 cfg_1850 = load_config(cfg_path, secrets)
                 self.assertEqual(cfg_1850.gpu.lock_core_clock_mhz, 1850)
-                self.assertEqual(cfg_1850.thermal.nvme_sensor1_stop_c, 84.0)
-                self.assertEqual(cfg_1850.thermal.nvme_sensor1_resume_c, 79.0)
+                self.assertEqual(cfg_1850.thermal.nvme_sensor1_stop_c, 92.0)
+                self.assertEqual(cfg_1850.thermal.nvme_sensor1_resume_c, 86.0)
 
                 # Rejects RTX 5060 Ti clock (2700 MHz) on RTX 3060 (max 2100 MHz)
                 rc_bad, msg_bad = cmd_set_clock(cfg_path, secrets, ctrl, 2700, now_ts=1003.0, hw=hw_3060)

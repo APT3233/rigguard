@@ -169,11 +169,12 @@ def _soft_hot_reason(cfg: AppConfig, gpu: GpuMetrics, nvme: NvmeTemps) -> str | 
     if (
         cfg.thermal.nvme_monitoring
         and nvme.sensor1_c is not None
-        and nvme.sensor1_c >= (cfg.thermal.nvme_sensor1_stop_c - 1.5)
+        and nvme.sensor1_c >= (cfg.thermal.nvme_sensor1_stop_c - cfg.thermal.soft_throttle_margin_c)
     ):
+        nvme_soft = cfg.thermal.nvme_sensor1_stop_c - cfg.thermal.soft_throttle_margin_c
         return (
             f"NVMe Sensor 1 {nvme.sensor1_c:.1f}C >= soft limit "
-            f"{cfg.thermal.nvme_sensor1_stop_c - 1.5:.1f}C"
+            f"{nvme_soft:.1f}C"
         )
     return None
 

@@ -199,8 +199,8 @@ class TestTelegramBot(unittest.TestCase):
                 self.assertEqual(cfg_high.gpu.power_limit_w, 160)
                 self.assertEqual(cfg_high.thermal.gpu_stop_c, 78.0)
                 self.assertEqual(cfg_high.thermal.gpu_resume_c, 66.0)
-                self.assertEqual(cfg_high.thermal.nvme_sensor1_stop_c, 84.0)
-                self.assertEqual(cfg_high.thermal.nvme_sensor1_resume_c, 79.0)
+                self.assertEqual(cfg_high.thermal.nvme_sensor1_stop_c, 92.0)
+                self.assertEqual(cfg_high.thermal.nvme_sensor1_resume_c, 86.0)
                 self.assertIn(["nvidia-smi", "-pl", "160"], fake.commands)
                 self.assertIn(["nvidia-smi", "-lgc", "300,2700"], fake.commands)
                 self.assertIn("2700", cb_clk.toast)
@@ -226,8 +226,8 @@ class TestTelegramBot(unittest.TestCase):
                 self.assertEqual(cfg_low.gpu.power_limit_w, 150)
                 self.assertEqual(cfg_low.thermal.gpu_stop_c, 70.0)
                 self.assertEqual(cfg_low.thermal.gpu_resume_c, 58.0)
-                self.assertEqual(cfg_low.thermal.nvme_sensor1_stop_c, 83.0)
-                self.assertEqual(cfg_low.thermal.nvme_sensor1_resume_c, 78.0)
+                self.assertEqual(cfg_low.thermal.nvme_sensor1_stop_c, 90.0)
+                self.assertEqual(cfg_low.thermal.nvme_sensor1_resume_c, 84.0)
 
                 cb_sw = handler.handle_callback(chat_id="777888", data="sw:kryptex_qtc_sg", now_ts=1004.0)
                 assert cb_sw is not None
@@ -241,7 +241,7 @@ class TestTelegramBot(unittest.TestCase):
                 cb_safety = handler.handle_callback(chat_id="777888", data="menu:safety", now_ts=1006.0)
                 assert cb_safety is not None
                 self.assertIn("70°C", cb_safety.text)
-                self.assertIn("83°C", cb_safety.text)
+                self.assertIn("90°C", cb_safety.text)
 
                 # 4. Earnings menu via Reply button and Inline callback
                 from minner.earnings import CoinEarnings, EarningsSummary
@@ -750,7 +750,7 @@ class TestTelegramBot(unittest.TestCase):
                 .replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700")
                 .replace("power_limit_w = 150", "power_limit_w = 160")
                 .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
-                .replace("nvme_sensor1_stop_c = 83.0", "nvme_sensor1_stop_c = 84.0"),
+                .replace("nvme_sensor1_stop_c = 90.0", "nvme_sensor1_stop_c = 92.0"),
                 encoding="utf-8",
             )
             hw_5060 = GpuHardwareInfo("NVIDIA GeForce RTX 5060 Ti", 150, 180, 198, 3090, 16311)

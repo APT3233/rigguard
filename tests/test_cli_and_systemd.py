@@ -530,8 +530,8 @@ class TestCliAndSystemd(unittest.TestCase):
                 .replace("power_limit_w = 150", "power_limit_w = 160")
                 .replace("gpu_stop_c = 72.0", "gpu_stop_c = 78.0")
                 .replace("gpu_resume_c = 60.0", "gpu_resume_c = 66.0")
-                .replace("nvme_sensor1_stop_c = 83.0", "nvme_sensor1_stop_c = 84.0")
-                .replace("nvme_sensor1_resume_c = 78.0", "nvme_sensor1_resume_c = 79.0"),
+                .replace("nvme_sensor1_stop_c = 90.0", "nvme_sensor1_stop_c = 92.0")
+                .replace("nvme_sensor1_resume_c = 84.0", "nvme_sensor1_resume_c = 86.0"),
                 encoding="utf-8",
             )
             secrets_path = Path(tmp) / "secrets.env"
@@ -549,7 +549,7 @@ class TestCliAndSystemd(unittest.TestCase):
                 )
             )
             cool_enough_gpu = GpuMetrics(45.0, 16.0, 1300, 1200, 16311, 0, 1200)
-            safe_nvme = NvmeTemps(49.0, 80.5, "/sys/class/hwmon/hwmon1")  # < 83C hard stop, > 78C resume
+            safe_nvme = NvmeTemps(49.0, 86.5, "/sys/class/hwmon/hwmon1")  # < 90C hard stop, > 84C resume
             with (
                 patch("minner.cli.read_gpu_metrics", return_value=cool_enough_gpu),
                 patch("minner.cli.read_nvme_temps", return_value=safe_nvme),
@@ -572,13 +572,13 @@ class TestCliAndSystemd(unittest.TestCase):
             self.assertIsNone(st1.cooldown_since)
             self.assertTrue(miner_env_path.is_file())
 
-            # 2. PAUSED_THERMAL + lowering tier (2700 -> 2000) while STILL >= hard cutoff (84.5C) -> stays PAUSED_THERMAL
+            # 2. PAUSED_THERMAL + lowering tier (2700 -> 2000) while STILL >= hard cutoff (91.5C) -> stays PAUSED_THERMAL
             cfg_path.write_text(
                 cfg_path.read_text(encoding="utf-8").replace("lock_core_clock_mhz = 2000", "lock_core_clock_mhz = 2700"),
                 encoding="utf-8",
             )
             ctrl.save_state(WatchdogState(mode=MinerMode.PAUSED_THERMAL, thermal_step_offset=-1))
-            still_hot_nvme = NvmeTemps(52.0, 84.5, "/sys/class/hwmon/hwmon1")
+            still_hot_nvme = NvmeTemps(52.0, 91.5, "/sys/class/hwmon/hwmon1")
             with (
                 patch("minner.cli.read_gpu_metrics", return_value=cool_enough_gpu),
                 patch("minner.cli.read_nvme_temps", return_value=still_hot_nvme),

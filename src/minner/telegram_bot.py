@@ -818,7 +818,11 @@ def _clock_menu_reply(
             mark = "✅ "
         else:
             mark = ""
-        ssd_part = f" · SSD {t.nvme_sensor1_stop_c:.0f}°C" if t.nvme_sensor1_stop_c > 83.0 else ""
+        ssd_part = (
+            f" · SSD {t.nvme_sensor1_stop_c:.0f}°C"
+            if t.nvme_sensor1_stop_c > tiers[0].nvme_sensor1_stop_c
+            else ""
+        )
         btn_label = f"{mark}{t.icon} {t.label} · {t.clock_mhz} MHz (GPU {t.gpu_stop_c:.0f}°C{ssd_part})"
         rows.append([{"text": btn_label, "callback_data": f"clk:{t.clock_mhz}"}])
     if state.mode == MinerMode.LOCKED_THERMAL:
